@@ -16,11 +16,12 @@ Hammerspoon eventtap (modifier key hold/release)
   → Overlay + menu bar updates
 ```
 
-Everything runs inside `~/.hammerspoon/init.lua` — no external bash scripts at runtime.
+Everything runs inside Hammerspoon — no external bash scripts at runtime. `~/.hammerspoon/init.lua` wires together the modules in `~/.hammerspoon/local_whisper/`.
 
 ## Key paths
 
-- `~/.hammerspoon/init.lua` — main config (overlay, recording, insertion, hotkeys, menu bar)
+- `~/.hammerspoon/init.lua` — entry point (key detection, startup, wiring)
+- `~/.hammerspoon/local_whisper/` — modules: `config` (paths/settings), `dictation`, `overlay`, `menubar`, `actions`, `llm`, `meeting`, `notepad`, `audio_route`, `recent`, and pure `text`/`vad`/`wav`
 - `~/.hammerspoon/local_whisper_actions.lua` — user voice commands (optional, auto-reloads)
 - `~/.local-whisper/` — all user settings (lang, model, output, prompt, recent dictations)
 - `~/whisper.cpp/build/bin/whisper-cli` — transcription binary
@@ -31,7 +32,9 @@ Everything runs inside `~/.hammerspoon/init.lua` — no external bash scripts at
 
 ## Conventions
 
-- Single-file architecture: all runtime logic in init.lua
+- One module per concern in `hammerspoon/local_whisper/`; `init.lua` stays a thin loader
+- Pure logic (no `hs`) lives in `text`/`vad`/`wav` with unit tests: `lua5.4 tests/lua/run.lua`
+- Modules must not `require` each other in a cycle; pass callbacks via `setup()` (see `overlay`)
 - Hammerspoon API: `hs.canvas` for overlay, `hs.eventtap` for key detection and typing, `hs.pasteboard` for paste mode, `hs.task` for async processes, `hs.menubar` for status icon
 - whisper.cpp binary is `whisper-cli`, NOT `main`
 - No Python anywhere — this is a pure C/Lua stack

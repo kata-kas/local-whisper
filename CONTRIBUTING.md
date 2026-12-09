@@ -18,7 +18,7 @@ Open an issue describing the use case. Voice command ideas are especially welcom
 ## Pull requests
 
 1. Fork the repo and create a branch
-2. Make your changes — the entire runtime is in `~/.hammerspoon/init.lua`
+2. Make your changes in `hammerspoon/` and run `./install.sh` (or copy `init.lua` and `local_whisper/` to `~/.hammerspoon/`)
 3. Test by reloading Hammerspoon (click menu bar icon > Reload Config)
 4. Check the log for errors
 5. Open a PR with a short description of what and why
@@ -26,14 +26,17 @@ Open an issue describing the use case. Voice command ideas are especially welcom
 ### Code style
 
 - Lua: local variables, no globals, descriptive names
-- Keep it simple — this is a single-file architecture by design
+- Keep it simple — one module per concern under `hammerspoon/local_whisper/`; `init.lua` only wires them together
+- Logic that doesn't need Hammerspoon goes in a pure module (`text`, `vad`, `wav`) with tests in `tests/lua/`
 - Voice commands go in `local_whisper_actions.lua`, not in `init.lua`
 - No Python, no network calls — everything stays local
 
 ### Project structure
 
 ```
-hammerspoon/init.lua                    # Main runtime (all logic)
+hammerspoon/init.lua                    # Entry point: wires the modules together
+hammerspoon/local_whisper/              # Runtime modules (config, dictation, overlay, meeting, ...)
+tests/lua/                              # Unit tests for the pure modules (lua5.4 tests/lua/run.lua)
 hammerspoon/local_whisper_actions.example.lua  # Example voice commands
 install.sh                              # Automated installer
 setup.sh                                # Interactive setup wizard
