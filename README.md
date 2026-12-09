@@ -164,6 +164,20 @@ Refinement only runs on text longer than 50 characters. Short dictations are ins
 | `~/.local-whisper/refine_model` | Ollama model to use (default: `gemma3:4b`) |
 | `~/.local-whisper/refine_prompt` | Custom instructions for the LLM |
 
+## Meeting summaries with Claude (optional)
+
+Meeting mode can summarize transcripts with the [Claude Code](https://claude.com/claude-code) CLI instead of Ollama. **This sends the meeting transcript to Anthropic** — everything else stays local.
+
+1. Install and log in to Claude Code (`claude` on your PATH, e.g. `~/.local/bin/claude`)
+2. Click **Meeting summary** in the menu bar to switch from Ollama to Claude (or `echo claude > ~/.local-whisper/summary_provider`)
+
+| File | What it does |
+|------|-------------|
+| `~/.local-whisper/summary_provider` | `ollama` (default, local, needs LLM Refine ON) or `claude` |
+| `~/.local-whisper/summary_model` | Claude model alias (default: `sonnet`) |
+
+The summary runs `claude -p` with all tools disabled and a 3-minute timeout; the transcript is always saved even if summarization fails. For long-lived unattended use, consider `claude setup-token`.
+
 ## Faster live preview
 
 By default, partial transcription uses the same model as final transcription. For faster live preview, download a smaller model:

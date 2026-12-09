@@ -134,6 +134,54 @@ local function cycleRefine()
     setRefineMode(not current)
 end
 
+-- Meeting summary provider
+--   "ollama" (default): local, requires LLM Refine ON and Ollama running
+--   "claude": Claude Code CLI (`claude -p`) — NOTE: sends the transcript to Anthropic
+local SUMMARY_PROVIDER_FILE = CONFIG_DIR .. "/summary_provider"
+local SUMMARY_MODEL_FILE = CONFIG_DIR .. "/summary_model"  -- claude model alias (default: sonnet)
+local SUMMARY_DEFAULT_CLAUDE_MODEL = "sonnet"
+local SUMMARY_CLAUDE_TIMEOUT_SECONDS = 180
+local CLAUDE_BIN_CANDIDATES = {
+    HOME .. "/.local/bin/claude",
+    HOME .. "/.claude/local/claude",
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+}
+
+local function findClaudeBin()
+    for _, path in ipairs(CLAUDE_BIN_CANDIDATES) do
+        if hs.fs.attributes(path) then return path end
+    end
+    return nil
+end
+
+local function getSummaryProvider()
+    local f = io.open(SUMMARY_PROVIDER_FILE, "r")
+    if f then
+        local val = f:read("*a"):gsub("%s+", ""); f:close()
+        if val == "claude" then return "claude" end
+    end
+    return "ollama"
+end
+
+local function setSummaryProvider(provider)
+    local f = io.open(SUMMARY_PROVIDER_FILE, "w")
+    if f then f:write(provider); f:close() end
+end
+
+local function cycleSummaryProvider()
+    setSummaryProvider(getSummaryProvider() == "claude" and "ollama" or "claude")
+end
+
+local function getSummaryClaudeModel()
+    local f = io.open(SUMMARY_MODEL_FILE, "r")
+    if f then
+        local val = f:read("*a"):gsub("%s+", ""); f:close()
+        if val ~= "" then return val end
+    end
+    return SUMMARY_DEFAULT_CLAUDE_MODEL
+end
+
 -- Timing
 local PARTIAL_INTERVAL = 2.0   -- seconds between partial transcriptions
 local OVERLAY_LINGER = 0.5     -- seconds to show final text before closing
@@ -998,6 +1046,18 @@ local function buildMenuBarMenu()
             disabled = true,
         })
     end
+
+    -- Meeting summary provider
+    local summaryLabel
+    if getSummaryProvider() == "claude" then
+        summaryLabel = findClaudeBin() and ("Claude (" .. getSummaryClaudeModel() .. ")") or "Claude (CLI not found)"
+    else
+        summaryLabel = "Ollama (local, needs LLM Refine ON)"
+    end
+    table.insert(items, {
+        title = "Meeting summary: " .. summaryLabel,
+        fn = function() cycleSummaryProvider(); updateMenuBar() end,
+    })
 
     -- Preferred langs
     local preferred = table.concat(getPreferredLangs(), ", ")
@@ -2252,51 +2312,100 @@ saveMeetingOutput = function(notes, callback)
         transcriptText = transcriptText .. "[" .. chunk.time .. "] " .. chunk.text .. "\n\n"
     end
 
-    -- Build the markdown
-    local md = "# Meeting Notes — " .. os.date("%Y-%m-%d %H:%M") .. "\n\n"
-
-    if notes and notes:gsub("%s+", "") ~= "" then
-        md = md .. "## My Notes\n\n" .. notes .. "\n\n"
+    -- Build the markdown (summary section added when one was generated)
+    local function buildMarkdown(summary)
+        local out = "# Meeting Notes — " .. os.date("%Y-%m-%d %H:%M") .. "\n\n"
+        if summary then
+            out = out .. "## Summary\n\n" .. summary .. "\n\n"
+        end
+        if notes and notes:gsub("%s+", "") ~= "" then
+            out = out .. "## My Notes\n\n" .. notes .. "\n\n"
+        end
+        if transcriptText ~= "" then
+            out = out .. (summary and "## Full Transcript\n\n" or "## Transcript\n\n") .. transcriptText
+        end
+        return out
     end
 
-    if transcriptText ~= "" then
-        md = md .. "## Transcript\n\n" .. transcriptText
+    -- Save regardless of summary success; guarded so it runs exactly once
+    local saved = false
+    local function finish(summary)
+        if saved then return end
+        saved = true
+        if summary then
+            summary = summary:gsub("^%s+", ""):gsub("%s+$", "")
+            if summary == "" then summary = nil end
+        end
+        if summary then log("meeting: summary generated (" .. #summary .. " chars)") end
+        local fout = io.open(filepath, "w")
+        if fout then fout:write(buildMarkdown(summary)); fout:close() end
+        log("meeting: saved to " .. filepath)
+        setNotepadStatus("Saved to " .. filepath)
+        callback(filepath)
     end
 
-    -- Try to summarize with Ollama
-    if getRefineMode() and hasOllama() and #transcriptText > 100 then
+    local summaryInstructions = "Summarize this meeting transcript into: 1) Key Points (bullet list), 2) Action Items (bullet list), 3) Decisions Made (bullet list). Be concise. Output ONLY the summary in markdown format."
+    local provider = getSummaryProvider()
+    local claudeBin = provider == "claude" and findClaudeBin() or nil
+
+    if #transcriptText <= 100 then
+        finish(nil)
+    elseif claudeBin then
+        -- Summarize with Claude Code CLI (transcript leaves the machine)
+        setNotepadStatus("Generating summary with Claude...")
+        local tmpTranscript = WHISPER_TMP .. "/meeting_summary_transcript.txt"
+        local f = io.open(tmpTranscript, "w")
+        if f then f:write(transcriptText); f:close() end
+        local function shquote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+        local cmd = shquote(claudeBin)
+            .. " -p " .. shquote(summaryInstructions .. " The transcript is provided on stdin.")
+            .. " --model " .. shquote(getSummaryClaudeModel())
+            .. " --tools ''"
+            .. " --no-session-persistence"
+            .. " < " .. shquote(tmpTranscript)
+        local watchdog
+        local task = hs.task.new("/bin/sh", function(code, stdout, stderr)
+            if watchdog then watchdog:stop() end
+            os.remove(tmpTranscript)
+            if code == 0 and stdout and #stdout > 0 then
+                finish(stdout)
+            else
+                log("meeting: claude summary failed (exit " .. tostring(code) .. "): " .. tostring(stderr):sub(1, 300))
+                finish(nil)
+            end
+        end, { "-c", cmd })
+        task:setEnvironment({
+            HOME = HOME,
+            USER = os.getenv("USER") or "",
+            PATH = HOME .. "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        })
+        watchdog = hs.timer.doAfter(SUMMARY_CLAUDE_TIMEOUT_SECONDS, function()
+            if task:isRunning() then
+                log("meeting: claude summary timed out after " .. SUMMARY_CLAUDE_TIMEOUT_SECONDS .. "s")
+                task:terminate()
+            end
+            os.remove(tmpTranscript)
+            finish(nil)
+        end)
+        task:start()
+    elseif provider == "ollama" and getRefineMode() and hasOllama() then
+        -- Summarize with local Ollama
         setNotepadStatus("Generating summary with Ollama...")
-        local summaryPrompt = "Summarize this meeting transcript into: 1) Key Points (bullet list), 2) Action Items (bullet list), 3) Decisions Made (bullet list). Be concise. Output ONLY the summary in markdown format.\n\n" .. transcriptText:sub(1, 4000)
         local jsonPayload = hs.json.encode({
             model = getRefineModel(),
-            prompt = summaryPrompt,
+            prompt = summaryInstructions .. "\n\n" .. transcriptText:sub(1, 4000),
             stream = false,
         })
         local tmpPayload = WHISPER_TMP .. "/meeting_summary_payload.json"
         local f = io.open(tmpPayload, "w")
         if f then f:write(jsonPayload); f:close() end
         local task = hs.task.new("/usr/bin/curl", function(code, stdout, stderr)
+            local summary = nil
             if code == 0 and stdout and #stdout > 0 then
                 local ok, result = pcall(hs.json.decode, stdout)
-                if ok and result and result.response then
-                    local summary = result.response:gsub("^%s+", ""):gsub("%s+$", "")
-                    if summary ~= "" then
-                        md = "# Meeting Notes — " .. os.date("%Y-%m-%d %H:%M") .. "\n\n"
-                            .. "## Summary\n\n" .. summary .. "\n\n"
-                        if notes and notes:gsub("%s+", "") ~= "" then
-                            md = md .. "## My Notes\n\n" .. notes .. "\n\n"
-                        end
-                        md = md .. "## Full Transcript\n\n" .. transcriptText
-                        log("meeting: summary generated (" .. #summary .. " chars)")
-                    end
-                end
+                if ok and result and result.response then summary = result.response end
             end
-            -- Save regardless of summary success
-            local fout = io.open(filepath, "w")
-            if fout then fout:write(md); fout:close() end
-            log("meeting: saved to " .. filepath)
-            setNotepadStatus("Saved to " .. filepath)
-            callback(filepath)
+            finish(summary)
         end, {
             "-s", "-X", "POST",
             "http://localhost:11434/api/generate",
@@ -2307,11 +2416,8 @@ saveMeetingOutput = function(notes, callback)
         task:setEnvironment({ HOME = HOME, PATH = "/usr/bin:/bin" })
         task:start()
     else
-        local fout = io.open(filepath, "w")
-        if fout then fout:write(md); fout:close() end
-        log("meeting: saved to " .. filepath)
-        setNotepadStatus("Saved to " .. filepath)
-        callback(filepath)
+        if provider == "claude" then log("meeting: summary provider is claude but CLI not found") end
+        finish(nil)
     end
 end
 
