@@ -3,7 +3,6 @@
 set -euo pipefail
 
 # ─── Colors ──────────────────────────────────────────────────────────────────
-RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
@@ -82,6 +81,7 @@ if [[ -d "$WHISPER_CPP_DIR" ]]; then
         info "Kept ~/whisper.cpp"
     fi
 else
+    # shellcheck disable=SC2088  # literal ~ in a message, not a path
     info "~/whisper.cpp not found (skipped)"
 fi
 

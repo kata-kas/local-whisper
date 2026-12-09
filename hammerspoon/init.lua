@@ -660,6 +660,13 @@ end
 --------------------------------------------------------------------------------
 
 local overlay = nil
+
+-- Forward declarations: overlay callbacks and the silence detector below
+-- reference these before their definitions. Without them, Lua resolves the
+-- names as (always-nil) globals.
+local isRecording = false
+local overlayPinned = false
+local hideOverlay, stopRecording
 local btnColor = { red = 0.5, green = 0.8, blue = 1.0, alpha = 1.0 }
 local btnHover = { red = 0.7, green = 0.9, blue = 1.0, alpha = 1.0 }
 
@@ -880,7 +887,7 @@ local function showOverlay()
     overlay:show()
 end
 
-local function hideOverlay()
+hideOverlay = function()
     if overlayPinned then return end  -- pinned overlay stays open
     if overlay then overlay:delete(); overlay = nil end
 end
@@ -894,16 +901,10 @@ local function setOverlayText(text)
     if overlay then overlay[EL.text].text = text end
 end
 
-local function setOverlayStatus()
-    refreshOverlayLabels()
-end
-
 --------------------------------------------------------------------------------
 -- State
 --------------------------------------------------------------------------------
 
-local isRecording = false
-local overlayPinned = false
 local ffmpegTask = nil
 local partialTimer = nil
 local partialBusy = false
@@ -918,9 +919,6 @@ local clockTimer = nil
 local recordingStartTime = 0
 local pulseAlpha = 1.0
 local pulseFading = true
-
--- Undo state
-local lastInsertedText = nil
 
 -- Recent dictations (newest first, max 10)
 local MAX_RECENT = 10
@@ -1303,8 +1301,6 @@ local function finishInsertion(text, detectedLang)
     end
 
     if ctx.insert then
-        -- Track for undo
-        lastInsertedText = finalText
         insertTextAtCursor(finalText, ctx.outputMode)
         ctx.inserted = true
 
@@ -1543,7 +1539,7 @@ local function startRecording()
     silenceTimer = hs.timer.doEvery(1.0, checkSilence)
 end
 
-local function stopRecording()
+stopRecording = function()
     if not isRecording then return end
     isRecording = false
     log("recording: stop")
@@ -1629,7 +1625,7 @@ local MEETING_OVERLAP_SECONDS = 4                     -- audio reused at the hea
 local MEETING_TRANSCRIBE_POLL_SECONDS = 2
 local MEETING_WINDOW_TIMEOUT_SECONDS = 60             -- watchdog: kill task if it runs longer than this
 local MEETING_PCM_BYTES_PER_SEC = 16000 * 2           -- 16 kHz, mono, 16-bit
-local MEETING_AGGREGATE_NAME = "local-whisper Output"
+local MEETING_AGGREGATE_NAME = "local-whisper Output"  -- luacheck: ignore 211 (name created by tools/aggregate-audio.swift)
 local MEETING_HELPER_BIN = CONFIG_DIR .. "/bin/aggregate-audio"
 -- meetingRecording and meetingStartTime are forward-declared before buildMenuBarMenu
 local meetingFfmpegTask = nil

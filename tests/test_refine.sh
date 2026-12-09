@@ -6,7 +6,6 @@ set -euo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
 BOLD='\033[1m'
 NC='\033[0m'
 
@@ -87,10 +86,10 @@ test_case() {
             [[ "$output" == "$expected" ]] && passed=true
             ;;
         contains)
-            echo "$output" | grep -qi "$expected" && passed=true
+            grep -qi "$expected" <<< "$output" && passed=true
             ;;
         not_contains)
-            ! echo "$output" | grep -qi "$expected" && passed=true
+            ! grep -qi "$expected" <<< "$output" && passed=true
             ;;
         starts_with)
             [[ "$output" == "$expected"* ]] && passed=true
