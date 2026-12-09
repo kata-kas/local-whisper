@@ -231,6 +231,13 @@ if [[ "$ENABLE_MEETING" =~ ^[Yy]$ ]]; then
     info "Building audio helper (swiftc)..."
     if swiftc -O "$HELPER_SRC" -o "$HELPER_BIN"; then
         ok "Helper installed at $HELPER_BIN"
+        # Streaming meeting transcription uses large-v3-turbo (fast + accurate)
+        TURBO_MODEL="$WHISPER_CPP_DIR/models/ggml-large-v3-turbo-q5_0.bin"
+        if [[ ! -f "$TURBO_MODEL" ]]; then
+            info "Downloading ggml-large-v3-turbo-q5_0.bin for live meeting transcription (~550 MB)..."
+            (cd "$WHISPER_CPP_DIR" && bash ./models/download-ggml-model.sh large-v3-turbo-q5_0) \
+                || warn "Turbo model download failed — meeting mode will use your dictation model"
+        fi
     else
         error "Failed to build audio helper. Is the Xcode Command Line Tools package installed?"
         error "  xcode-select --install"
