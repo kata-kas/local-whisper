@@ -166,6 +166,16 @@ Refinement only runs on text longer than 50 characters. Short dictations are ins
 | `~/.local-whisper/refine_model` | Ollama model to use (default: `gemma3:4b`) |
 | `~/.local-whisper/refine_prompt` | Custom instructions for the LLM |
 
+## Meeting mode (optional)
+
+Captures call audio (Zoom, Meet, Teams…) through BlackHole and your microphone, and transcribes both **live**, Granola-style:
+
+- **Me / Them**: your mic is labelled **Me**, call audio is **Them** (speaker separation by source, not by voice: several remote people all show as Them)
+- **Streaming**: a grey live line updates about every second while someone talks; when they pause it becomes a final, timestamped line
+- **Fast**: a resident `whisper-server` keeps the model loaded on a private Unix socket (no network port). It uses `ggml-large-v3-turbo-q5_0` if present (the installer downloads it), otherwise your dictation model
+- **Speakers instead of headphones**: lines your mic picks up from the call are detected and dropped as echo
+- Transcripts are saved to `~/.local-whisper/meetings/` with speaker labels, plus an optional summary (below)
+
 ## Meeting summaries with Claude (optional)
 
 Meeting mode can summarize transcripts with the [Claude Code](https://claude.com/claude-code) CLI instead of Ollama. **This sends the meeting transcript to Anthropic** — everything else stays local.

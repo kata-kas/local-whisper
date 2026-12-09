@@ -1631,38 +1631,65 @@ end)
 --------------------------------------------------------------------------------
 
 local MEETINGS_DIR = CONFIG_DIR .. "/meetings"
-local MEETING_CHUNK_SECONDS = 8                       -- step between window starts
-local MEETING_OVERLAP_SECONDS = 4                     -- audio reused at the head of each window for context
-local MEETING_TRANSCRIBE_POLL_SECONDS = 2
-local MEETING_WINDOW_TIMEOUT_SECONDS = 60             -- watchdog: kill task if it runs longer than this
-local MEETING_PCM_BYTES_PER_SEC = 16000 * 2           -- 16 kHz, mono, 16-bit
+-- Streaming transcription: the mic ("Me") and system audio via BlackHole
+-- ("Them") are recorded to separate PCM files and transcribed by a resident
+-- whisper-server (model stays loaded). Each source is split into utterances
+-- by energy-based voice activity detection: while someone talks, a grey
+-- "live" line refreshes about every second; when they pause, the utterance
+-- is transcribed once more and committed as a final, speaker-labelled line.
+local MC = {
+    SAMPLE_RATE = 16000,              -- 16 kHz, mono, s16le
+    FRAME_SECONDS = 0.1,              -- energy-analysis frame
+    TICK_SECONDS = 0.25,              -- analysis/scheduling tick
+    LIVE_INTERVAL = 1.0,              -- min seconds between live updates per speaker
+    SILENCE_COMMIT = 0.8,             -- pause that ends an utterance
+    MAX_UTTERANCE = 20,               -- force-commit long monologues (seconds)
+    MIN_SPEECH = 0.3,                 -- ignore blips shorter than this
+    PAD_SECONDS = 0.3,                -- audio kept around speech edges
+    SPEECH_MIN_DBFS = -50,            -- frames quieter than this are never speech
+    SPEECH_ABOVE_FLOOR_DB = 10,       -- ...and must be this far above the noise floor
+    REQUEST_TIMEOUT = 30,             -- per-request watchdog (seconds)
+    SERVER_START_TIMEOUT = 60,        -- model load timeout (seconds)
+    ECHO_SIMILARITY = 0.6,            -- "Me" lines this similar to overlapping "Them" lines are echo
+    SERVER_BIN = HOME .. "/whisper.cpp/build/bin/whisper-server",
+    PREFERRED_MODEL = MODELS_DIR .. "/ggml-large-v3-turbo-q5_0.bin",
+    SERVER_SOCKET = WHISPER_TMP .. "/whisper-server.sock",   -- private Unix socket, no network port
+    SERVER_LOG = WHISPER_TMP .. "/whisper-server.log",
+    CURL = "/usr/bin/curl",
+}
+MC.PCM_BYTES_PER_SEC = MC.SAMPLE_RATE * 2
+MC.FRAME_BYTES = math.floor(MC.PCM_BYTES_PER_SEC * MC.FRAME_SECONDS)
 local MEETING_AGGREGATE_NAME = "local-whisper Output"  -- luacheck: ignore 211 (name created by tools/aggregate-audio.swift)
 local MEETING_HELPER_BIN = CONFIG_DIR .. "/bin/aggregate-audio"
 -- meetingRecording and meetingStartTime are forward-declared before buildMenuBarMenu
-local meetingFfmpegTask = nil
 local meetingChunkDir = WHISPER_TMP .. "/meeting_chunks"
-local meetingPcmPath = meetingChunkDir .. "/recording.pcm"
-local meetingTranscript = {}
+local meetingTranscript = {}       -- committed lines: { id, speaker, time, startSec, endSec, text }
 local meetingNotepad = nil
-local meetingTranscribeTimer = nil
 local meetingControlTimer = nil
-local meetingNextWindowIdx = 1
-local meetingLastEmittedText = ""
+-- Streaming runtime state (one table: the main chunk is near Lua's 200-local limit)
+local ms = {
+    streams = {},       -- per-source capture + VAD state (see newMeetingStream)
+    queue = {},         -- pending whisper requests (commits before lives)
+    inFlight = nil,     -- the request currently at the server
+    serverTask = nil,
+    serverReady = false,
+    tickTimer = nil,
+    requestSeq = 0,
+    lineSeq = 0,
+}
 local meetingStopFlushed = false
-local meetingWindowQueue = {}        -- pending windows waiting to slice+transcribe
-local meetingProcessing = false      -- one slice+whisper pipeline at a time
-local meetingPendingTranscriptions = 0
 local meetingStopping = false
 local meetingSavingOutput = false
 local meetingPriorOutputUID = nil
 -- Strong refs to in-flight hs.task objects so they can't be garbage-collected
 -- before their callbacks fire. Hammerspoon's hs.task wraps a Lua userdata
 -- whose __gc tears down the callback; without this table, locals in the
--- slice/whisper closures may be reaped between spawn and completion and
--- silently drop the callback. Keyed by an opaque token; cleared in callback.
+-- request closures may be reaped between spawn and completion and silently
+-- drop the callback. Keyed by an opaque token; cleared in callback.
 local meetingActiveTasks = {}
 local meetingActiveTasksSeq = 0
 local saveMeetingOutput
+local stopMeetingServer
 
 -- Run the aggregate-audio helper synchronously; returns (stdout, exitCode).
 local function runAudioHelper(...)
@@ -1897,12 +1924,11 @@ local function meetingNotepadHTML(meetingTitle)
         font-family: -apple-system, BlinkMacSystemFont, sans-serif;
     }
     #notes::placeholder { color: #555; }
+    #panel-transcript { overflow-y: auto; }
     #transcript {
-        flex: 1;
-        padding: 12px 14px;
+        padding: 12px 14px 0 14px;
         font-size: 12px;
         line-height: 1.6;
-        overflow-y: auto;
         color: #bbb;
         white-space: pre-wrap;
     }
@@ -1911,16 +1937,15 @@ local function meetingNotepadHTML(meetingTitle)
         color: #6e7890;
         font-size: 12px;
     }
-    .chunk {
-        margin-bottom: 8px;
-        padding-bottom: 8px;
-        border-bottom: 1px solid #222;
-    }
-    .chunk-time {
-        font-size: 10px;
-        color: #e94560;
-        margin-bottom: 2px;
-    }
+    .line { margin-bottom: 10px; }
+    .line-head { font-size: 10px; margin-bottom: 2px; }
+    .who { font-weight: 700; margin-right: 6px; }
+    .who-me { color: #4fd1c5; }
+    .who-them { color: #f6ad55; }
+    .when { color: #6e7890; }
+    .line-text { color: #d6d6d6; }
+    .line.live .line-text { color: #8b93a7; font-style: italic; }
+    #live { padding: 0 14px 10px 14px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; flex-shrink: 0; }
     .status {
         padding: 4px 14px;
         font-size: 11px;
@@ -1940,18 +1965,19 @@ local function meetingNotepadHTML(meetingTitle)
         </div>
     </div>
     <div class="tabs">
-        <div class="tab active" onclick="switchTab('notes')">My Notes</div>
-        <div class="tab" onclick="switchTab('transcript')">Live Transcript</div>
+        <div class="tab active" onclick="switchTab('transcript')">Live Transcript</div>
+        <div class="tab" onclick="switchTab('notes')">My Notes</div>
     </div>
-    <div class="panel active" id="panel-notes">
-        <div class="notes-hint">Use this pane for your own notes. The live transcript appears in the Transcript tab every few seconds.</div>
+    <div class="panel" id="panel-notes">
+        <div class="notes-hint">Use this pane for your own notes. They are saved with the transcript.</div>
         <textarea id="notes" placeholder="Type your meeting notes here...&#10;&#10;Tips:&#10;- Key decisions&#10;- Action items&#10;- Questions to follow up"></textarea>
     </div>
-    <div class="panel" id="panel-transcript">
-        <div class="transcript-empty" id="transcript-empty">Listening... first transcript chunk should appear in about ]] .. tostring(MEETING_CHUNK_SECONDS) .. [[ seconds.</div>
+    <div class="panel active" id="panel-transcript">
+        <div class="transcript-empty" id="transcript-empty">Listening... text appears as people speak. Your mic is <b>Me</b>, call audio is <b>Them</b>.</div>
         <div id="transcript"></div>
+        <div id="live"></div>
     </div>
-    <div class="status" id="status">Recording from BlackHole 2ch... waiting for first transcript chunk.</div>
+    <div class="status" id="status">Loading transcription model...</div>
 <script>
     window.stopRequested = false;
 
@@ -1975,22 +2001,67 @@ local function meetingNotepadHTML(meetingTitle)
         if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
     }
 
-    // Called from Lua to append transcript chunks
-    function appendTranscript(time, text) {
+    // Transcript rendering (called from Lua with JSON-encoded objects).
+    // All text goes through textContent, never innerHTML.
+    function buildLine(o, live) {
+        let div = document.createElement('div');
+        div.className = 'line' + (live ? ' live' : '');
+        let head = document.createElement('div');
+        head.className = 'line-head';
+        let who = document.createElement('span');
+        who.className = 'who ' + (o.speaker === 'Me' ? 'who-me' : 'who-them');
+        who.textContent = o.speaker;
+        head.appendChild(who);
+        if (o.time) {
+            let when = document.createElement('span');
+            when.className = 'when';
+            when.textContent = o.time;
+            head.appendChild(when);
+        }
+        let text = document.createElement('div');
+        text.className = 'line-text';
+        text.textContent = o.text;
+        div.appendChild(head);
+        div.appendChild(text);
+        return div;
+    }
+    function nearBottom(el) { return el.scrollHeight - el.scrollTop - el.clientHeight < 60; }
+    function hideEmpty() {
         let empty = document.getElementById('transcript-empty');
         if (empty) empty.remove();
-        let div = document.createElement('div');
-        div.className = 'chunk';
-        let timeDiv = document.createElement('div');
-        timeDiv.className = 'chunk-time';
-        timeDiv.textContent = time;
-        let textDiv = document.createElement('div');
-        textDiv.textContent = text;
-        div.appendChild(timeDiv);
-        div.appendChild(textDiv);
+    }
+    // Insert a final line, keeping lines ordered by start time
+    function commitLine(o) {
+        hideEmpty();
+        let panel = document.getElementById('panel-transcript');
+        let stick = nearBottom(panel);
         let container = document.getElementById('transcript');
-        container.appendChild(div);
-        container.scrollTop = container.scrollHeight;
+        let div = buildLine(o, false);
+        div.id = 'line-' + o.id;
+        div.dataset.start = o.start;
+        let before = null;
+        for (const el of container.children) {
+            if (parseFloat(el.dataset.start) > o.start) { before = el; break; }
+        }
+        container.insertBefore(div, before);
+        if (stick) panel.scrollTop = panel.scrollHeight;
+    }
+    function removeLine(id) {
+        let el = document.getElementById('line-' + id);
+        if (el) el.remove();
+    }
+    // Show/replace (or clear, with empty text) the in-progress line for a speaker
+    function setLive(o) {
+        let panel = document.getElementById('panel-transcript');
+        let stick = nearBottom(panel);
+        let liveBox = document.getElementById('live');
+        let existing = document.getElementById('live-' + o.speaker);
+        if (!o.text) { if (existing) existing.remove(); return; }
+        hideEmpty();
+        let div = buildLine(o, true);
+        div.id = 'live-' + o.speaker;
+        if (existing) liveBox.replaceChild(div, existing); else liveBox.appendChild(div);
+        if (stick) panel.scrollTop = panel.scrollHeight;
     }
 
     function setStatus(msg) {
@@ -2057,12 +2128,27 @@ local function getMeetingNotes(callback)
     end)
 end
 
--- Append a transcript chunk to the notepad
-local function appendTranscriptToNotepad(timeStr, text)
+-- Call a notepad JS function with one JSON-encoded object argument.
+-- JSON is a valid JS literal, so transcript text can't break out of it.
+local function notepadCall(fn, obj)
     if not meetingNotepad then return end
-    local escaped = text:gsub("\\", "\\\\"):gsub("'", "\\'"):gsub("\n", "\\n"):gsub("\r", "")
-    local timeEscaped = timeStr:gsub("'", "\\'")
-    meetingNotepad:evaluateJavaScript("appendTranscript('" .. timeEscaped .. "', '" .. escaped .. "')")
+    local ok, json = pcall(hs.json.encode, obj)
+    if not ok or not json then return end
+    meetingNotepad:evaluateJavaScript(fn .. "(" .. json .. ")")
+end
+
+local function notepadCommitLine(line)
+    notepadCall("commitLine", { id = line.id, speaker = line.speaker, time = line.time,
+        start = line.startSec, text = line.text })
+end
+
+local function notepadRemoveLine(id)
+    if not meetingNotepad then return end
+    meetingNotepad:evaluateJavaScript("removeLine(" .. math.floor(id) .. ")")
+end
+
+local function notepadSetLive(speaker, text)
+    notepadCall("setLive", { speaker = speaker, text = text or "" })
 end
 
 local function setNotepadStatus(msg)
@@ -2091,7 +2177,8 @@ local function pollMeetingControls()
 end
 
 local function maybeFinalizeMeetingSave()
-    if not meetingStopping or meetingSavingOutput or meetingPendingTranscriptions > 0 then return end
+    if not meetingStopping or meetingSavingOutput or not meetingStopFlushed then return end
+    if #ms.queue > 0 or ms.inFlight then return end
     meetingSavingOutput = true
     setNotepadStatus("Saving meeting notes...")
     getMeetingNotes(function(notes)
@@ -2099,6 +2186,7 @@ local function maybeFinalizeMeetingSave()
             meetingStopping = false
             if meetingControlTimer then meetingControlTimer:stop(); meetingControlTimer = nil end
             restorePriorOutput()
+            stopMeetingServer()
             setNotepadSavedState()
             updateMenuBar()
             hs.notify.new({
@@ -2109,203 +2197,424 @@ local function maybeFinalizeMeetingSave()
     end)
 end
 
--- Bounds (in seconds) of the Nth transcription window. Windows after the
--- first start MEETING_OVERLAP_SECONDS earlier than the previous one ended,
--- giving whisper context across word boundaries.
-local function meetingWindowBounds(idx)
-    if idx == 1 then return 0, MEETING_CHUNK_SECONDS end
-    local startSec = MEETING_CHUNK_SECONDS * (idx - 1) - MEETING_OVERLAP_SECONDS
-    local endSec   = MEETING_CHUNK_SECONDS * idx
-    return startSec, endSec
+--------------------------------------------------------------------------------
+-- Streaming transcription engine
+--------------------------------------------------------------------------------
+
+-- Only these escape the engine's do-block (keeps the main chunk under
+-- Lua's 200-local limit)
+local newMeetingStream, meetingTick, flushMeetingStreams, startMeetingCapture, stopMeetingCapture, startMeetingServer
+
+do
+local function fmtMeetingTime(sec)
+    sec = math.max(0, math.floor(sec))
+    return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
 end
 
--- Remove the duplicated overlap region from the start of `curr`. Whisper's
--- output for the same audio shifts with context, so an exact suffix/prefix
--- match almost never fires. Instead: search for the last K words of `prev`
--- anywhere in the first half of `curr`, and strip everything up to and
--- including that match. K decreases from 6 down to 3 to allow for word
--- drops; below 3 false-positive risk on common phrases is too high.
-local function stripOverlap(prev, curr)
-    if prev == "" or curr == "" then return curr end
-    local function words(s)
-        local out = {}
-        for w in s:gmatch("%S+") do table.insert(out, w) end
-        return out
+newMeetingStream = function(key, speaker, device)
+    return {
+        key = key,                 -- "me" / "them" (file names)
+        speaker = speaker,         -- "Me" / "Them" (labels)
+        device = device,           -- avfoundation device string, e.g. ":BlackHole 2ch"
+        pcm = meetingChunkDir .. "/" .. key .. ".pcm",
+        ffmpeg = nil,
+        readPos = 0,               -- bytes analysed so far
+        floorDb = -60,             -- adaptive noise floor
+        committedUntil = 0,        -- seconds: audio before this is done
+        segId = 0,                 -- increments per utterance
+        segStart = nil,            -- seconds: start of the open utterance incl. padding (nil = silence)
+        speechFrom = 0,            -- seconds: first speech frame of the open utterance
+        lastSpeech = 0,            -- seconds: end of the most recent speech frame
+        lastLiveAt = 0,            -- wall clock of the last live request
+        liveAudioEnd = 0,          -- audio covered by the last live request
+        liveSegId = nil,           -- utterance the on-screen live line belongs to
+        lastCommitted = "",        -- previous final text (whisper prompt context)
+        offset = nil,              -- seconds this stream started after the meeting (capture start-up delay)
+    }
+end
+
+-- RMS level of one s16le frame in dBFS (every 4th sample is plenty).
+local function frameDbfs(data)
+    local sum, n = 0, 0
+    for pos = 1, #data - 1, 8 do
+        local v = string.unpack("<i2", data, pos)
+        sum = sum + v * v
+        n = n + 1
     end
-    local function norm(w)
-        local s = w:lower():gsub("^[%p]+", ""):gsub("[%p]+$", "")
-        return s  -- discard gsub's replacement-count second return value
+    if n == 0 or sum == 0 then return -100 end
+    return 20 * math.log(math.sqrt(sum / n) / 32768, 10)
+end
+
+-- Read newly recorded audio and update the utterance state for one stream.
+local function analyzeMeetingStream(st)
+    local attr = hs.fs.attributes(st.pcm)
+    if not attr then return end
+    -- Devices start capturing at different moments (BlackHole can lag the mic
+    -- by seconds); measure it once so both streams share one meeting clock.
+    if not st.offset and attr.size > 0 then
+        local elapsed = hs.timer.secondsSinceEpoch() - (meetingStartTime or 0)
+        st.offset = math.max(0, elapsed - attr.size / MC.PCM_BYTES_PER_SEC)
+        log(string.format("meeting: %s stream started %.2fs after meeting start", st.key, st.offset))
     end
-    local p, c = words(prev), words(curr)
-    if #p < 3 or #c < 3 then return curr end
-    local searchLimit = math.min(#c - 1, math.max(8, math.floor(#c * 0.6)))
-    for k = math.min(6, #p), 3, -1 do
-        local tail = {}
-        for i = #p - k + 1, #p do table.insert(tail, norm(p[i])) end
-        for startPos = 1, searchLimit - k + 1 do
-            local match = true
-            for j = 1, k do
-                if norm(c[startPos + j - 1]) ~= tail[j] then match = false; break end
+    local available = attr.size - st.readPos
+    local frames = math.floor(available / MC.FRAME_BYTES)
+    if frames <= 0 then return end
+    local f = io.open(st.pcm, "rb")
+    if not f then return end
+    f:seek("set", st.readPos)
+    local data = f:read(frames * MC.FRAME_BYTES) or ""
+    f:close()
+    for i = 0, frames - 1 do
+        local frame = data:sub(i * MC.FRAME_BYTES + 1, (i + 1) * MC.FRAME_BYTES)
+        if #frame < MC.FRAME_BYTES then break end
+        local frameStart = st.readPos / MC.PCM_BYTES_PER_SEC
+        local frameEnd = frameStart + MC.FRAME_SECONDS
+        local db = frameDbfs(frame)
+        local speech = db > math.max(MC.SPEECH_MIN_DBFS, st.floorDb + MC.SPEECH_ABOVE_FLOOR_DB)
+        -- Noise floor: drop instantly, rise slowly (~0.2 dB/s)
+        if db < st.floorDb then st.floorDb = math.max(db, -80)
+        else st.floorDb = math.min(st.floorDb + 0.02, -20) end
+        if speech then
+            if not st.segStart then
+                st.segId = st.segId + 1
+                st.segStart = math.max(st.committedUntil, frameStart - MC.PAD_SECONDS)
+                st.speechFrom = frameStart
+                st.liveAudioEnd = 0
             end
-            if match then
-                local out = {}
-                for i = startPos + k, #c do table.insert(out, c[i]) end
-                return table.concat(out, " ")
+            st.lastSpeech = frameEnd
+        end
+        st.readPos = st.readPos + MC.FRAME_BYTES
+    end
+end
+
+-- Write [startSec, endSec) of a stream's PCM as a 16 kHz mono WAV file.
+local function writeMeetingWav(st, startSec, endSec, path)
+    local startByte = math.floor(startSec * MC.SAMPLE_RATE) * 2
+    local endByte = math.floor(endSec * MC.SAMPLE_RATE) * 2
+    if endByte <= startByte then return false end
+    local f = io.open(st.pcm, "rb")
+    if not f then return false end
+    f:seek("set", startByte)
+    local data = f:read(endByte - startByte) or ""
+    f:close()
+    if #data < 2 then return false end
+    if #data % 2 == 1 then data = data:sub(1, -2) end
+    local header = string.pack("<c4I4c4c4I4I2I2I4I4I2I2c4I4",
+        "RIFF", 36 + #data, "WAVE", "fmt ", 16, 1, 1,
+        MC.SAMPLE_RATE, MC.PCM_BYTES_PER_SEC, 2, 16, "data", #data)
+    local out = io.open(path, "wb")
+    if not out then return false end
+    out:write(header, data)
+    out:close()
+    return true
+end
+
+local function cleanWhisperText(text)
+    text = (text or ""):gsub("%[[^%]]*%]", ""):gsub("%([^%)]*%)", "")
+    text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if text == "" or isHallucination(text) then return "" end
+    return text
+end
+
+-- Fraction of the shorter text's words that also appear in the other text.
+local function wordOverlap(a, b)
+    local function set(s)
+        local t, n = {}, 0
+        for w in s:lower():gmatch("[%w']+") do
+            if not t[w] then t[w] = true; n = n + 1 end
+        end
+        return t, n
+    end
+    local sa, na = set(a)
+    local sb, nb = set(b)
+    if na == 0 or nb == 0 then return 0 end
+    local common = 0
+    for w in pairs(sa) do if sb[w] then common = common + 1 end end
+    return common / math.min(na, nb)
+end
+
+-- With speakers instead of headphones the mic hears the call too. Drop a
+-- "Me" line when it overlaps in time with a near-identical "Them" line.
+local function isEchoPair(meLine, themLine)
+    if meLine.endSec < themLine.startSec - 2 or meLine.startSec > themLine.endSec + 2 then return false end
+    return wordOverlap(meLine.text, themLine.text) >= MC.ECHO_SIMILARITY
+end
+
+local function addMeetingLine(st, startSec, endSec, text)
+    -- Stream-relative seconds -> shared meeting clock
+    startSec = startSec + (st.offset or 0)
+    endSec = endSec + (st.offset or 0)
+    local line = { speaker = st.speaker, startSec = startSec, endSec = endSec,
+        time = fmtMeetingTime(startSec), text = text }
+    for i = #meetingTranscript, 1, -1 do
+        local other = meetingTranscript[i]
+        if other.speaker ~= line.speaker then
+            local me = line.speaker == "Me" and line or other
+            local them = line.speaker == "Me" and other or line
+            if isEchoPair(me, them) then
+                if me == line then
+                    log("meeting: dropped echo (Me ≈ Them): " .. text:sub(1, 60))
+                    return
+                end
+                log("meeting: removed earlier echo (Me ≈ Them): " .. other.text:sub(1, 60))
+                table.remove(meetingTranscript, i)
+                notepadRemoveLine(other.id)
             end
         end
     end
-    return curr
+    ms.lineSeq = ms.lineSeq + 1
+    line.id = ms.lineSeq
+    table.insert(meetingTranscript, line)
+    notepadCommitLine(line)
+    log(string.format("meeting: %s [%s] %d chars", line.speaker, line.time, #text))
 end
 
-local sliceAndTranscribeWindow  -- forward decl
+local pumpMeetingQueue  -- forward decl
 
--- Pop the next pending window off the queue and run it. Whisper.cpp on
--- Apple Silicon Metal doesn't tolerate concurrent invocations well (they
--- deadlock racing for the GPU), so the pipeline serializes here.
-local function processNextWindow()
-    if meetingProcessing then return end
-    if #meetingWindowQueue == 0 then return end
-    local job = table.remove(meetingWindowQueue, 1)
-    meetingProcessing = true
-    sliceAndTranscribeWindow(job.idx, job.startSec, job.endSec)
-end
-
--- Slice [startSec, endSec) from the growing PCM recording into a temp WAV,
--- then run whisper on it; on success, dedupe overlap and append to the
--- transcript. Two-stage hs.task pipeline: ffmpeg → whisper. Serialized
--- via meetingProcessing/meetingWindowQueue.
-sliceAndTranscribeWindow = function(idx, startSec, endSec)
-    local windowPath = string.format("%s/window_%04d.wav", meetingChunkDir, idx)
-    local outPrefix  = string.format("%s/window_%04d", meetingChunkDir, idx)
-    local outTxtPath = outPrefix .. ".txt"
-    local startLabelSec = MEETING_CHUNK_SECONDS * (idx - 1)
-    local timeStr = string.format("%d:%02d",
-        math.floor(startLabelSec / 60), startLabelSec % 60)
-
-    -- pending count was already incremented by enqueueWindow
-
-    local released = false
-    local taskToken
-    local watchdog
-    local function release(reason)
-        if released then return end
-        released = true
-        if watchdog then watchdog:stop(); watchdog = nil end
-        if taskToken then meetingActiveTasks[taskToken] = nil; taskToken = nil end
-        os.remove(windowPath)
-        os.remove(outTxtPath)
-        meetingPendingTranscriptions = math.max(0, meetingPendingTranscriptions - 1)
-        meetingProcessing = false
-        if reason then log("meeting: window " .. idx .. " released: " .. reason) end
-        maybeFinalizeMeetingSave()
-        processNextWindow()
+-- Commits jump ahead of live previews; at most one live request per speaker.
+local function enqueueMeetingRequest(req)
+    for i = #ms.queue, 1, -1 do
+        local q = ms.queue[i]
+        if q.kind == "live" and q.stream == req.stream then table.remove(ms.queue, i) end
     end
+    if req.kind == "commit" then
+        local pos = #ms.queue + 1
+        for i, q in ipairs(ms.queue) do
+            if q.kind == "live" then pos = i; break end
+        end
+        table.insert(ms.queue, pos, req)
+    else
+        table.insert(ms.queue, req)
+    end
+end
 
-    -- Single shell pipeline: ffmpeg slices PCM → whisper writes -otxt file.
-    -- Replaces the previous nested hs.task (slice's callback spawning whisper),
-    -- which was hanging on the second window — whisper exited cleanly but the
-    -- inner hs.task callback never fired. With one task we get one reliable
-    -- exit callback; whisper output is read from the file, not piped stdout.
-    local model = getModelPath()
-    local function shquote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
-    local cmd = string.format(
-        "set -e\n" ..
-        "%s -y -hide_banner -loglevel error -f s16le -ar 16000 -ac 1 -ss %.3f -i %s -t %.3f %s\n" ..
-        "%s -m %s -f %s -otxt -of %s --no-prints -t 4 -l auto >/dev/null 2>&1\n",
-        shquote(FFMPEG), startSec, shquote(meetingPcmPath), endSec - startSec, shquote(windowPath),
-        shquote(WHISPER_BIN), shquote(model), shquote(windowPath), shquote(outPrefix)
-    )
+local function finishMeetingRequest(req, text)
+    local st = req.stream
+    if req.kind == "live" then
+        -- Only show it if that utterance is still the open one
+        if text ~= "" and st.segStart and st.segId == req.segId then
+            st.liveSegId = req.segId
+            notepadSetLive(st.speaker, text)
+        end
+    else
+        if text ~= "" then
+            addMeetingLine(st, req.startSec, req.endSec, text)
+            st.lastCommitted = text
+        end
+        if st.liveSegId == req.segId then
+            st.liveSegId = nil
+            notepadSetLive(st.speaker, "")
+        end
+    end
+end
 
+local function runMeetingRequest(req)
+    ms.requestSeq = ms.requestSeq + 1
+    local seq = ms.requestSeq
+    local wavPath = string.format("%s/%s_%s_%d.wav", meetingChunkDir, req.stream.key, req.kind, seq)
+    if not writeMeetingWav(req.stream, req.startSec, req.endSec, wavPath) then
+        ms.inFlight = nil
+        return false
+    end
+    ms.inFlight = req
+    local args = {
+        "-s", "--max-time", tostring(MC.REQUEST_TIMEOUT),
+        "--unix-socket", MC.SERVER_SOCKET, "http://localhost/inference",
+        "-F", "file=@" .. wavPath,
+        "--form-string", "response_format=json",
+        "--form-string", "temperature=0",
+        "--form-string", "suppress_nst=true",
+    }
+    if req.kind == "live" then
+        -- Previews: no temperature fallback, keep them quick
+        table.insert(args, "--form-string"); table.insert(args, "temperature_inc=0")
+    end
+    local prompt = req.stream.lastCommitted
+    if prompt ~= "" then
+        table.insert(args, "--form-string"); table.insert(args, "prompt=" .. prompt:sub(-200))
+    end
     meetingActiveTasksSeq = meetingActiveTasksSeq + 1
-    taskToken = "win_" .. idx .. "_" .. meetingActiveTasksSeq
-
-    local task = hs.task.new("/bin/sh", function(code, _stdout, _stderr)
-        if released then return end  -- watchdog already handled this
-        if code ~= 0 then
-            log("meeting: window " .. idx .. " pipeline exited " .. tostring(code))
-            release(nil)
-            return
-        end
-        local ok, err = pcall(function()
-            local f = io.open(outTxtPath, "r")
-            if not f then
-                log("meeting: window " .. idx .. " no output file")
-                return
+    local token = "req_" .. meetingActiveTasksSeq
+    local done = false
+    local function complete(text)
+        if done then return end
+        done = true
+        meetingActiveTasks[token] = nil
+        os.remove(wavPath)
+        ms.inFlight = nil
+        local ok, err = pcall(finishMeetingRequest, req, text)
+        if not ok then log("meeting: request handler error: " .. tostring(err)) end
+        maybeFinalizeMeetingSave()
+        pumpMeetingQueue()
+    end
+    local task = hs.task.new(MC.CURL, function(code, stdout, stderr)
+        local text = ""
+        if code == 0 and stdout and #stdout > 0 then
+            local ok, result = pcall(hs.json.decode, stdout)
+            if ok and type(result) == "table" and type(result.text) == "string" then
+                text = cleanWhisperText(result.text)
+            else
+                log("meeting: unexpected server response: " .. stdout:sub(1, 120))
             end
-            local raw = f:read("*all") or ""
-            f:close()
-            local text = raw:gsub("%[.*%]", ""):gsub("^%s+", ""):gsub("%s+$", "")
-            if text == "" or isHallucination(text) then return end
-            local emit = stripOverlap(meetingLastEmittedText, text)
-            meetingLastEmittedText = text
-            if emit ~= "" then
-                table.insert(meetingTranscript, { time = timeStr, text = emit })
-                appendTranscriptToNotepad(timeStr, emit)
-                log("meeting: window " .. idx .. " → " .. #emit .. " chars (raw " .. #text .. ")")
-            end
-        end)
-        if not ok then
-            log("meeting: window " .. idx .. " emit error: " .. tostring(err))
+        else
+            log(string.format("meeting: %s request failed (curl exit %s)", req.kind, tostring(code)))
         end
-        release(nil)
-    end, { "-c", cmd })
-    task:setEnvironment({ HOME = HOME, PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" })
-    meetingActiveTasks[taskToken] = task
-
-    -- Watchdog: if a window's pipeline runs longer than the timeout (whisper
-    -- hangs, OS-level pipe stuck, whatever), kill it and release the lock so
-    -- subsequent windows aren't blocked forever.
-    watchdog = hs.timer.doAfter(MEETING_WINDOW_TIMEOUT_SECONDS, function()
-        if released then return end
-        log("meeting: window " .. idx .. " timed out after " .. MEETING_WINDOW_TIMEOUT_SECONDS .. "s, killing")
-        if task and task:isRunning() then task:terminate() end
-        release("watchdog timeout")
-    end)
-
-    log("meeting: window " .. idx .. " starting [" .. string.format("%.1f, %.1f", startSec, endSec) .. "]")
+        complete(text)
+    end, args)
+    task:setEnvironment({ HOME = HOME, PATH = "/usr/bin:/bin" })
+    meetingActiveTasks[token] = task
     if not task:start() then
-        release("pipeline failed to start")
+        log("meeting: curl failed to start")
+        complete("")
+        return true
+    end
+    return true
+end
+
+pumpMeetingQueue = function()
+    if ms.inFlight or not ms.serverReady then return end
+    while #ms.queue > 0 do
+        local req = table.remove(ms.queue, 1)
+        if runMeetingRequest(req) then return end
+    end
+    maybeFinalizeMeetingSave()
+end
+
+-- Decide whether each stream's open utterance should be previewed or committed.
+local function scheduleMeetingStream(st, force)
+    if not st.segStart then
+        st.committedUntil = math.max(st.committedUntil, st.readPos / MC.PCM_BYTES_PER_SEC - MC.PAD_SECONDS)
+        return
+    end
+    local now = st.readPos / MC.PCM_BYTES_PER_SEC
+    local silentFor = now - st.lastSpeech
+    local segLen = now - st.segStart
+    local paused = silentFor >= MC.SILENCE_COMMIT
+    if force or paused or segLen >= MC.MAX_UTTERANCE then
+        local segEnd = paused and math.min(now, st.lastSpeech + MC.PAD_SECONDS) or now
+        if st.lastSpeech - st.speechFrom >= MC.MIN_SPEECH then
+            enqueueMeetingRequest({ kind = "commit", stream = st, segId = st.segId,
+                startSec = st.segStart, endSec = segEnd })
+        elseif st.liveSegId == st.segId then
+            st.liveSegId = nil
+            notepadSetLive(st.speaker, "")
+        end
+        st.committedUntil = segEnd
+        if paused or force then
+            st.segStart = nil
+        else
+            -- Monologue: continue with a fresh utterance right where we cut
+            st.segId = st.segId + 1
+            st.segStart = segEnd
+            st.speechFrom = segEnd
+            st.liveAudioEnd = 0
+        end
+        return
+    end
+    local wall = hs.timer.secondsSinceEpoch()
+    if wall - st.lastLiveAt >= MC.LIVE_INTERVAL and now - st.liveAudioEnd >= 0.4
+       and st.lastSpeech - st.speechFrom >= MC.MIN_SPEECH then
+        st.lastLiveAt = wall
+        st.liveAudioEnd = now
+        enqueueMeetingRequest({ kind = "live", stream = st, segId = st.segId,
+            startSec = st.segStart, endSec = now })
     end
 end
 
--- Enqueue a window job and inc the pending count up front (so save logic
--- waits for it). Actual slicing+whisper runs serialized via processNextWindow.
-local function enqueueWindow(idx, startSec, endSec)
-    meetingPendingTranscriptions = meetingPendingTranscriptions + 1
-    table.insert(meetingWindowQueue, { idx = idx, startSec = startSec, endSec = endSec })
-end
-
--- Tick: enqueue any windows whose audio has fully arrived in recording.pcm.
-local function emitReadyWindows()
-    if not meetingRecording and not meetingStopping then return end
-    local attr = hs.fs.attributes(meetingPcmPath)
-    if not attr or attr.size <= 0 then return end
-    local recordedSec = attr.size / MEETING_PCM_BYTES_PER_SEC
-    local startSec, endSec = meetingWindowBounds(meetingNextWindowIdx)
-    while recordedSec >= endSec do
-        log(string.format("meeting: enqueue window %d [%.1f, %.1f] (recorded %.1fs, queue=%d, processing=%s)",
-            meetingNextWindowIdx, startSec, endSec, recordedSec,
-            #meetingWindowQueue, tostring(meetingProcessing)))
-        enqueueWindow(meetingNextWindowIdx, startSec, endSec)
-        meetingNextWindowIdx = meetingNextWindowIdx + 1
-        startSec, endSec = meetingWindowBounds(meetingNextWindowIdx)
+meetingTick = function()
+    for _, st in ipairs(ms.streams) do
+        local ok, err = pcall(function()
+            analyzeMeetingStream(st)
+            if meetingRecording then scheduleMeetingStream(st, false) end
+        end)
+        if not ok then log("meeting: stream " .. st.key .. " error: " .. tostring(err)) end
     end
-    processNextWindow()
+    pumpMeetingQueue()
 end
 
--- Stop-time flush: enqueue one last partial window for [next.start, recording-end).
-local function emitFinalPartialWindow()
+-- Stop-time flush: analyse the tail and commit whatever is still open.
+flushMeetingStreams = function()
     if meetingStopFlushed then return end
+    for _, st in ipairs(ms.streams) do
+        pcall(function()
+            analyzeMeetingStream(st)
+            scheduleMeetingStream(st, true)
+        end)
+    end
     meetingStopFlushed = true
-    local attr = hs.fs.attributes(meetingPcmPath)
-    if not attr or attr.size <= 0 then return end
-    local recordedSec = attr.size / MEETING_PCM_BYTES_PER_SEC
-    local startSec, _ = meetingWindowBounds(meetingNextWindowIdx)
-    if recordedSec - startSec < 1.0 then return end  -- skip tail under 1s
-    enqueueWindow(meetingNextWindowIdx, startSec, recordedSec)
-    meetingNextWindowIdx = meetingNextWindowIdx + 1
-    processNextWindow()
+    pumpMeetingQueue()
 end
+
+startMeetingCapture = function(st)
+    local args = { "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "avfoundation", "-i", st.device,
+        "-ac", "1", "-ar", tostring(MC.SAMPLE_RATE),
+        "-flush_packets", "1", "-f", "s16le", st.pcm }
+    st.ffmpeg = hs.task.new(FFMPEG, function(code)
+        log("meeting: ffmpeg (" .. st.key .. ") exited " .. tostring(code))
+    end, args)
+    st.ffmpeg:setEnvironment({ HOME = HOME, PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" })
+    if not st.ffmpeg:start() then log("meeting: ffmpeg (" .. st.key .. ") failed to start") end
+end
+
+stopMeetingCapture = function()
+    for _, st in ipairs(ms.streams) do
+        if st.ffmpeg and st.ffmpeg:isRunning() then st.ffmpeg:interrupt() end
+        st.ffmpeg = nil
+    end
+end
+
+-- Resident whisper-server on a private Unix socket (no network port).
+startMeetingServer = function()
+    ms.serverReady = false
+    -- Clean up a server left over from a crashed session
+    os.execute("/usr/bin/pkill -f " .. "'" .. MC.SERVER_SOCKET:gsub("'", "'\\''") .. "' >/dev/null 2>&1")
+    os.remove(MC.SERVER_SOCKET)
+    if not hs.fs.attributes(MC.SERVER_BIN) then
+        log("meeting: whisper-server not found at " .. MC.SERVER_BIN)
+        setNotepadStatus("whisper-server not found — rebuild whisper.cpp (see README)")
+        return
+    end
+    local model = hs.fs.attributes(MC.PREFERRED_MODEL) and MC.PREFERRED_MODEL or getModelPath()
+    local function shquote(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
+    local cmd = "exec " .. shquote(MC.SERVER_BIN)
+        .. " -m " .. shquote(model)
+        .. " --host " .. shquote(MC.SERVER_SOCKET)
+        .. " -t 4 -l auto -nt"
+        .. " >" .. shquote(MC.SERVER_LOG) .. " 2>&1"
+    ms.serverTask = hs.task.new("/bin/sh", function(code)
+        log("meeting: whisper-server exited " .. tostring(code))
+        ms.serverReady = false
+    end, { "-c", cmd })
+    ms.serverTask:setEnvironment({ HOME = HOME, PATH = "/usr/bin:/bin" })
+    ms.serverTask:start()
+    log("meeting: starting whisper-server with " .. model:match("[^/]+$"))
+    local started = hs.timer.secondsSinceEpoch()
+    local waiter
+    waiter = hs.timer.doEvery(0.25, function()
+        if not ms.serverTask then waiter:stop(); return end
+        if hs.fs.attributes(MC.SERVER_SOCKET) then
+            waiter:stop()
+            ms.serverReady = true
+            log(string.format("meeting: whisper-server ready in %.1fs", hs.timer.secondsSinceEpoch() - started))
+            setNotepadStatus("Live — Me: microphone · Them: call audio")
+            pumpMeetingQueue()
+        elseif not ms.serverTask:isRunning()
+            or hs.timer.secondsSinceEpoch() - started > MC.SERVER_START_TIMEOUT then
+            waiter:stop()
+            log("meeting: whisper-server failed to start (see " .. MC.SERVER_LOG .. ")")
+            setNotepadStatus("Transcription model failed to load — see whisper-server.log")
+        end
+    end)
+end
+
+stopMeetingServer = function()
+    ms.serverReady = false
+    if ms.serverTask and ms.serverTask:isRunning() then ms.serverTask:terminate() end
+    ms.serverTask = nil
+    os.remove(MC.SERVER_SOCKET)
+end
+end -- streaming engine
 
 -- Save meeting output as markdown
 saveMeetingOutput = function(notes, callback)
@@ -2314,10 +2623,14 @@ saveMeetingOutput = function(notes, callback)
     local filepath = MEETINGS_DIR .. "/" .. filename
 
     -- Build transcript text
-    local transcriptText = ""
-    for _, chunk in ipairs(meetingTranscript) do
-        transcriptText = transcriptText .. "[" .. chunk.time .. "] " .. chunk.text .. "\n\n"
+    local lines = {}
+    for _, line in ipairs(meetingTranscript) do table.insert(lines, line) end
+    table.sort(lines, function(x, y) return x.startSec < y.startSec end)
+    local parts = {}
+    for _, line in ipairs(lines) do
+        table.insert(parts, "[" .. line.time .. "] **" .. line.speaker .. ":** " .. line.text .. "\n\n")
     end
+    local transcriptText = table.concat(parts)
 
     -- Build the markdown (summary section added when one was generated)
     local function buildMarkdown(summary)
@@ -2351,7 +2664,7 @@ saveMeetingOutput = function(notes, callback)
         callback(filepath)
     end
 
-    local summaryInstructions = "Summarize this meeting transcript into: 1) Key Points (bullet list), 2) Action Items (bullet list), 3) Decisions Made (bullet list). Be concise. Output ONLY the summary in markdown format."
+    local summaryInstructions = "Summarize this meeting transcript into: 1) Key Points (bullet list), 2) Action Items (bullet list, say who owns each), 3) Decisions Made (bullet list). Lines are labelled Me (the user) and Them (the other participants). Be concise. Use ### headings. Output ONLY the summary in markdown format."
     local provider = getSummaryProvider()
     local claudeBin = provider == "claude" and findClaudeBin() or nil
 
@@ -2442,61 +2755,38 @@ startMeeting = function()
     meetingRecording = true
     meetingStartTime = hs.timer.secondsSinceEpoch()
     meetingTranscript = {}
-    meetingNextWindowIdx = 1
-    meetingLastEmittedText = ""
+    ms.queue = {}
+    ms.inFlight = nil
+    ms.requestSeq = 0
+    ms.lineSeq = 0
     meetingStopFlushed = false
-    meetingWindowQueue = {}
-    meetingProcessing = false
-    meetingPendingTranscriptions = 0
     meetingStopping = false
     meetingSavingOutput = false
 
     os.execute("rm -rf '" .. meetingChunkDir .. "'")
-    os.execute("mkdir -p '" .. meetingChunkDir .. "'")
+    os.execute("mkdir -p '" .. meetingChunkDir .. "' && chmod 700 '" .. meetingChunkDir .. "'")
 
     log("meeting: start")
 
     -- Route system audio through the aggregate so BlackHole receives it.
     switchToAggregateOutput()
 
-    -- Show notepad
     showMeetingNotepad()
+    startMeetingServer()
 
-    -- Record system audio (via BlackHole) AND the user's microphone, mixed
-    -- into a single growing raw PCM file. A Lua-side slicer (emitReadyWindows)
-    -- pulls overlapping windows out of this file and runs whisper on them,
-    -- so words straddling chunk boundaries don't get cut.
-    local bhDevice = getBlackHoleDevice()
+    -- Separate streams: call audio (BlackHole) = "Them", microphone = "Me"
+    ms.streams = { newMeetingStream("them", "Them", getBlackHoleDevice() or ":BlackHole 2ch") }
     local micDev = hs.audiodevice.defaultInputDevice()
     local micName = micDev and micDev:name() or nil
-    if micName == "BlackHole 2ch" then micName = nil end
-
-    local args = { "-y", "-f", "avfoundation", "-i", bhDevice }
-    if micName then
-        table.insert(args, "-f")
-        table.insert(args, "avfoundation")
-        table.insert(args, "-i")
-        table.insert(args, ":" .. micName)
-        table.insert(args, "-filter_complex")
-        table.insert(args, "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0")
-        log("meeting: capturing system audio + mic '" .. micName .. "'")
+    if micName and micName ~= "BlackHole 2ch" then
+        table.insert(ms.streams, 1, newMeetingStream("me", "Me", ":" .. micName))
+        log("meeting: capturing call audio (Them) + mic '" .. micName .. "' (Me)")
     else
-        log("meeting: capturing system audio only (no default input device)")
+        log("meeting: capturing call audio only (no usable default input device)")
     end
-    for _, a in ipairs({
-        "-ac", "1", "-ar", "16000",
-        "-f", "s16le",
-        meetingPcmPath,
-    }) do table.insert(args, a) end
+    for _, st in ipairs(ms.streams) do startMeetingCapture(st) end
 
-    meetingFfmpegTask = hs.task.new(FFMPEG, function(code, out, err)
-        log("meeting: ffmpeg exited " .. tostring(code))
-    end, args)
-    meetingFfmpegTask:setEnvironment({ HOME = HOME, PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" })
-    meetingFfmpegTask:start()
-
-    -- Periodically slice ready overlapping windows out of the growing PCM
-    meetingTranscribeTimer = hs.timer.doEvery(MEETING_TRANSCRIBE_POLL_SECONDS, emitReadyWindows)
+    ms.tickTimer = hs.timer.doEvery(MC.TICK_SECONDS, meetingTick)
     if meetingControlTimer then meetingControlTimer:stop(); meetingControlTimer = nil end
     meetingControlTimer = hs.timer.doEvery(0.5, pollMeetingControls)
 
@@ -2510,22 +2800,16 @@ stopMeeting = function()
     meetingRecording = false
     log("meeting: stop")
 
-    -- Stop ffmpeg
-    if meetingFfmpegTask and meetingFfmpegTask:isRunning() then
-        meetingFfmpegTask:interrupt()
-    end
-    meetingFfmpegTask = nil
-
-    -- Stop the slice/poll timers
-    if meetingTranscribeTimer then meetingTranscribeTimer:stop(); meetingTranscribeTimer = nil end
+    stopMeetingCapture()
     if meetingControlTimer then meetingControlTimer:stop(); meetingControlTimer = nil end
     meetingStopping = true
     setNotepadStoppingState()
+    setNotepadStatus("Finishing transcription...")
 
-    setNotepadStatus("Transcribing final window...")
-    hs.timer.doAfter(2, function()
-        emitReadyWindows()         -- catch any complete windows still pending
-        emitFinalPartialWindow()   -- flush trailing audio shorter than a full step
+    -- Give ffmpeg a moment to flush, then commit whatever is still open
+    hs.timer.doAfter(0.6, function()
+        if ms.tickTimer then ms.tickTimer:stop(); ms.tickTimer = nil end
+        flushMeetingStreams()
         maybeFinalizeMeetingSave()
     end)
 
@@ -2558,35 +2842,33 @@ function _G.meetingDoctor()
     add("meetingRecording", meetingRecording)
     add("meetingStopping", meetingStopping)
     add("meetingSavingOutput", meetingSavingOutput)
-    add("meetingProcessing", meetingProcessing)
-    add("meetingPendingTranscriptions", meetingPendingTranscriptions)
-    add("meetingNextWindowIdx", meetingNextWindowIdx)
-    add("meetingQueueLen", #meetingWindowQueue)
+    add("meetingStopFlushed", meetingStopFlushed)
+    add("serverReady", ms.serverReady)
+    add("serverRunning", ms.serverTask and ms.serverTask:isRunning() or false)
+    add("queueLen", #ms.queue)
+    add("inFlight", ms.inFlight and (ms.inFlight.kind .. ":" .. ms.inFlight.stream.key) or "<none>")
+    add("committedLines", #meetingTranscript)
     add("meetingPriorOutputUID", meetingPriorOutputUID or "<nil>")
-    add("meetingFfmpegRunning", meetingFfmpegTask and meetingFfmpegTask:isRunning() or false)
+    for _, st in ipairs(ms.streams) do
+        local attr = hs.fs.attributes(st.pcm)
+        add(st.key .. ".ffmpegRunning", st.ffmpeg and st.ffmpeg:isRunning() or false)
+        add(st.key .. ".recordedSec", string.format("%.1f", (attr and attr.size or 0) / MC.PCM_BYTES_PER_SEC))
+        add(st.key .. ".analysedSec", string.format("%.1f", st.readPos / MC.PCM_BYTES_PER_SEC))
+        add(st.key .. ".noiseFloorDb", string.format("%.1f", st.floorDb))
+        add(st.key .. ".inUtterance", st.segStart ~= nil)
+    end
     local active = 0
     for _ in pairs(meetingActiveTasks) do active = active + 1 end
     add("meetingActiveTasks", active)
-    local activeKeys = {}
-    for k, t in pairs(meetingActiveTasks) do
-        table.insert(activeKeys, k .. "(running=" .. tostring(t and t:isRunning()) .. ")")
-    end
-    add("meetingActiveTasksDetail", table.concat(activeKeys, ","))
-    local attr = hs.fs.attributes(meetingPcmPath)
-    add("recordingPcmBytes", attr and attr.size or 0)
-    if attr and attr.size > 0 then
-        add("recordingPcmSeconds", string.format("%.1f", attr.size / MEETING_PCM_BYTES_PER_SEC))
-    end
     return table.concat(lines, "\n")
 end
 
 -- Also restore on Hammerspoon shutdown / reload, in case a meeting is
 -- mid-flight when the user reloads config.
 hs.shutdownCallback = function()
+    stopMeetingServer()
     if meetingRecording or meetingStopping then
-        if meetingFfmpegTask and meetingFfmpegTask:isRunning() then
-            meetingFfmpegTask:interrupt()
-        end
+        stopMeetingCapture()
         if meetingPriorOutputUID then
             runAudioHelper("set-default", meetingPriorOutputUID)
         end

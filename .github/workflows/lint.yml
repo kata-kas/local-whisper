@@ -32,3 +32,9 @@ jobs:
         uses: lunarmodules/luacheck@cc089e3f65acdd1ef8716cc73a3eca24a6b845e4 # v1
         with:
           args: hammerspoon/
+      # luacheck parses with its own parser; this catches errors only the real
+      # Lua 5.4 compiler (Hammerspoon's) reports, e.g. the 200-local limit
+      - name: Compile with Lua 5.4
+        run: |
+          sudo apt-get install -y -qq lua5.4 >/dev/null
+          for f in hammerspoon/*.lua; do luac5.4 -p "$f"; done
