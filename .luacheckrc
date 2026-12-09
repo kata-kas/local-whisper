@@ -14,3 +14,6 @@ unused_args = false
 
 -- Long log/prompt strings are fine
 max_line_length = false
+
+-- Test runner helpers (tests/lua/run.lua)
+files["tests/lua"] = { globals = { "test", "eq", "near" } }

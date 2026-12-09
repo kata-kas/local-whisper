@@ -9,6 +9,11 @@ require("hs.ipc")
 --------------------------------------------------------------------------------
 
 local HOME = os.getenv("HOME")
+
+-- Pure, unit-tested modules (tests/lua); installed to ~/.hammerspoon/local_whisper/
+local lwText = require("local_whisper.text")
+local lwVad = require("local_whisper.vad")
+local lwWav = require("local_whisper.wav")
 local TMPDIR = os.getenv("TMPDIR")
 if not TMPDIR or TMPDIR == "" then
     -- Per-user private temp dir; never fall back to the shared /tmp
@@ -190,16 +195,6 @@ end
 local PARTIAL_INTERVAL = 2.0   -- seconds between partial transcriptions
 local OVERLAY_LINGER = 0.5     -- seconds to show final text before closing
 
--- Known whisper hallucinations on silence/short audio
-local HALLUCINATIONS = {
-    "you", "thank you", "thanks for watching", "thanks for listening",
-    "bye", "goodbye", "the end", "thank you for watching",
-    "subscribe", "like and subscribe", "see you", "you.",
-    "(applause)", "(keyboard clicking)", "(typing)", "(silence)",
-    "(soft music)", "(lighter clicking)", "(applauding)",
-    "[BLANK_AUDIO]", "[silence]",
-}
-
 --------------------------------------------------------------------------------
 -- Trigger key mapping
 --------------------------------------------------------------------------------
@@ -290,46 +285,6 @@ local function ensureParentDir(path)
     return ok == true or ok == 0
 end
 
-local function normalizeText(text)
-    return ((text or ""):gsub("%s+", " ")):gsub("^%s+", ""):gsub("%s+$", "")
-end
-
--- App bundle IDs where auto-capitalize should be skipped (terminals, code editors)
-local NO_CAPITALIZE_APPS = {
-    ["com.apple.Terminal"] = true,
-    ["com.googlecode.iterm2"] = true,
-    ["dev.warp.Warp-Stable"] = true,
-    ["com.microsoft.VSCode"] = true,
-    ["com.apple.dt.Xcode"] = true,
-    ["com.jetbrains.intellij"] = true,
-    ["com.sublimetext.4"] = true,
-    ["com.github.atom"] = true,
-    ["dev.zed.Zed"] = true,
-}
-
--- Text post-processing: capitalize, remove fillers, clean whitespace
--- appBundleID is optional; when provided, adjusts behavior per-app
-local function postProcess(text, appBundleID)
-    -- Trim
-    text = text:gsub("^%s+", ""):gsub("%s+$", "")
-    if text == "" then return text end
-    -- Remove filler words (standalone, case-insensitive)
-    text = text:gsub("%f[%w][Uu][mm]%f[%W]", "")
-    text = text:gsub("%f[%w][Uu][hh]%f[%W]", "")
-    text = text:gsub("%f[%w][Hh][Mm][Mm]+%f[%W]", "")
-    -- Remove "like," used as filler (comma-following)
-    text = text:gsub("%f[%w][Ll]ike,%s*", "")
-    -- Collapse multiple spaces
-    text = text:gsub("%s+", " ")
-    -- Trim again after removals
-    text = text:gsub("^%s+", ""):gsub("%s+$", "")
-    -- Auto-capitalize first letter (skip for terminals and code editors)
-    if not (appBundleID and NO_CAPITALIZE_APPS[appBundleID]) then
-        text = text:gsub("^%l", string.upper)
-    end
-    return text
-end
-
 local function refineWithOllama(text, callback)
     if not getRefineMode() or not hasOllama() or #text < REFINE_MIN_CHARS then
         callback(text)
@@ -351,13 +306,7 @@ local function refineWithOllama(text, callback)
         if code == 0 and stdout and #stdout > 0 then
             local ok, result = pcall(hs.json.decode, stdout)
             if ok and result and result.response then
-                local refined = result.response:gsub("^%s+", ""):gsub("%s+$", "")
-                -- Strip common LLM preamble
-                refined = refined:gsub("^[Hh]ere%s+is%s+the%s+cleaned%s+text:%s*\n?", "")
-                refined = refined:gsub("^[Hh]ere'?s?%s+the%s+cleaned[%-]?%s*text:%s*\n?", "")
-                refined = refined:gsub("^[Hh]ere%s+is%s+the%s+refined%s+text:%s*\n?", "")
-                refined = refined:gsub("^[Ss]ure[,!]?%s*[Hh]?e?r?e?'?s?%s*t?h?e?%s*", "")
-                refined = refined:gsub("^%s+", "")
+                local refined = lwText.stripPreamble(result.response)
                 if refined ~= "" then
                     log("refine: success (" .. #refined .. " chars)")
                     callback(refined)
@@ -375,18 +324,6 @@ local function refineWithOllama(text, callback)
     })
     task:setEnvironment({ HOME = HOME, PATH = "/usr/bin:/bin" })
     task:start()
-end
-
-local function isHallucination(text)
-    local lower = text:lower():gsub("^%s+", ""):gsub("%s+$", "")
-    -- strip trailing period for comparison
-    local stripped = lower:gsub("[%.%!%?]+$", "")
-    for _, h in ipairs(HALLUCINATIONS) do
-        if stripped == h:lower() or lower == h:lower() then return true end
-    end
-    -- Also filter anything in brackets/parens (whisper noise markers)
-    if lower:match("^%[.*%]$") or lower:match("^%(.*%)$") then return true end
-    return false
 end
 
 local function getChunkFiles()
@@ -547,7 +484,7 @@ local function buildActionContext(text, lang, mode)
 
     function ctx:setText(newText)
         if type(newText) ~= "string" then return end
-        self.text = normalizeText(newText)
+        self.text = lwText.normalize(newText)
         self.textLower = self.text:lower()
     end
 
@@ -1261,7 +1198,7 @@ local function doPartialTranscribe()
             lastChunkCount = completed
             if code2 ~= 0 or not isRecording then return end
             local text = (out2 or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
-            if text ~= "" and not isHallucination(text) then
+            if text ~= "" and not lwText.isHallucination(text) then
                 local display = text
                 if #display > 200 then display = "..." .. display:sub(-197) end
                 setOverlayText(display)
@@ -1294,10 +1231,10 @@ end
 -- Finish insertion after all processing (post-process, refine, hooks)
 local function finishInsertion(text, detectedLang)
     -- Build action context and run pre-insert hooks
-    local ctx = buildActionContext(normalizeText(text), detectedLang or getLang(), getOutputMode())
+    local ctx = buildActionContext(lwText.normalize(text), detectedLang or getLang(), getOutputMode())
     runPreInsertActions(ctx)
 
-    local finalText = normalizeText(ctx.text)
+    local finalText = lwText.normalize(ctx.text)
     if finalText == "" then
         log("final: empty text after actions")
         hideOverlay()
@@ -1310,7 +1247,7 @@ local function finishInsertion(text, detectedLang)
 
         -- Press Enter after insertion if enter mode is on
         -- (never in terminals/editors: dictated text must not be submitted as a command)
-        if getEnterMode() and not (capturedAppBundleID and NO_CAPITALIZE_APPS[capturedAppBundleID]) then
+        if getEnterMode() and not (capturedAppBundleID and lwText.NO_CAPITALIZE_APPS[capturedAppBundleID]) then
             hs.timer.doAfter(0.15, function()
                 hs.eventtap.keyStroke({}, "return")
             end)
@@ -1343,13 +1280,13 @@ end
 
 -- Insert transcribed text at cursor, with post-processing, optional LLM refinement, and action hooks
 local function insertTranscribedText(text, detectedLang)
-    if text == "" or isHallucination(text) then
+    if text == "" or lwText.isHallucination(text) then
         hideOverlay()
         return
     end
 
     -- Apply app-aware post-processing
-    text = postProcess(text, capturedAppBundleID)
+    text = lwText.postProcess(text, capturedAppBundleID)
     if text == "" then hideOverlay(); return end
 
     -- Skip LLM refinement for voice commands (refine would strip the prefix)
@@ -1639,15 +1576,7 @@ local MEETINGS_DIR = CONFIG_DIR .. "/meetings"
 -- is transcribed once more and committed as a final, speaker-labelled line.
 local MC = {
     SAMPLE_RATE = 16000,              -- 16 kHz, mono, s16le
-    FRAME_SECONDS = 0.1,              -- energy-analysis frame
     TICK_SECONDS = 0.25,              -- analysis/scheduling tick
-    LIVE_INTERVAL = 1.0,              -- min seconds between live updates per speaker
-    SILENCE_COMMIT = 0.8,             -- pause that ends an utterance
-    MAX_UTTERANCE = 20,               -- force-commit long monologues (seconds)
-    MIN_SPEECH = 0.3,                 -- ignore blips shorter than this
-    PAD_SECONDS = 0.3,                -- audio kept around speech edges
-    SPEECH_MIN_DBFS = -50,            -- frames quieter than this are never speech
-    SPEECH_ABOVE_FLOOR_DB = 10,       -- ...and must be this far above the noise floor
     REQUEST_TIMEOUT = 30,             -- per-request watchdog (seconds)
     SERVER_START_TIMEOUT = 60,        -- model load timeout (seconds)
     ECHO_SIMILARITY = 0.6,            -- "Me" lines this similar to overlapping "Them" lines are echo
@@ -1658,7 +1587,8 @@ local MC = {
     CURL = "/usr/bin/curl",
 }
 MC.PCM_BYTES_PER_SEC = MC.SAMPLE_RATE * 2
-MC.FRAME_BYTES = math.floor(MC.PCM_BYTES_PER_SEC * MC.FRAME_SECONDS)
+-- Voice-activity tuning (see local_whisper/vad.lua for the knobs)
+MC.VAD = lwVad.config({ SAMPLE_RATE = MC.SAMPLE_RATE })
 local MEETING_AGGREGATE_NAME = "local-whisper Output"  -- luacheck: ignore 211 (name created by tools/aggregate-audio.swift)
 local MEETING_HELPER_BIN = CONFIG_DIR .. "/bin/aggregate-audio"
 -- meetingRecording and meetingStartTime are forward-declared before buildMenuBarMenu
@@ -2212,37 +2142,16 @@ local function fmtMeetingTime(sec)
 end
 
 newMeetingStream = function(key, speaker, device)
-    return {
+    return lwVad.init({
         key = key,                 -- "me" / "them" (file names)
         speaker = speaker,         -- "Me" / "Them" (labels)
         device = device,           -- avfoundation device string, e.g. ":BlackHole 2ch"
         pcm = meetingChunkDir .. "/" .. key .. ".pcm",
         ffmpeg = nil,
-        readPos = 0,               -- bytes analysed so far
-        floorDb = -60,             -- adaptive noise floor
-        committedUntil = 0,        -- seconds: audio before this is done
-        segId = 0,                 -- increments per utterance
-        segStart = nil,            -- seconds: start of the open utterance incl. padding (nil = silence)
-        speechFrom = 0,            -- seconds: first speech frame of the open utterance
-        lastSpeech = 0,            -- seconds: end of the most recent speech frame
-        lastLiveAt = 0,            -- wall clock of the last live request
-        liveAudioEnd = 0,          -- audio covered by the last live request
         liveSegId = nil,           -- utterance the on-screen live line belongs to
         lastCommitted = "",        -- previous final text (whisper prompt context)
         offset = nil,              -- seconds this stream started after the meeting (capture start-up delay)
-    }
-end
-
--- RMS level of one s16le frame in dBFS (every 4th sample is plenty).
-local function frameDbfs(data)
-    local sum, n = 0, 0
-    for pos = 1, #data - 1, 8 do
-        local v = string.unpack("<i2", data, pos)
-        sum = sum + v * v
-        n = n + 1
-    end
-    if n == 0 or sum == 0 then return -100 end
-    return 20 * math.log(math.sqrt(sum / n) / 32768, 10)
+    })
 end
 
 -- Read newly recorded audio and update the utterance state for one stream.
@@ -2256,88 +2165,39 @@ local function analyzeMeetingStream(st)
         st.offset = math.max(0, elapsed - attr.size / MC.PCM_BYTES_PER_SEC)
         log(string.format("meeting: %s stream started %.2fs after meeting start", st.key, st.offset))
     end
-    local available = attr.size - st.readPos
-    local frames = math.floor(available / MC.FRAME_BYTES)
+    local frames = lwVad.framesAvailable(st, attr.size, MC.VAD)
     if frames <= 0 then return end
     local f = io.open(st.pcm, "rb")
     if not f then return end
     f:seek("set", st.readPos)
-    local data = f:read(frames * MC.FRAME_BYTES) or ""
+    local data = f:read(frames * MC.VAD.FRAME_BYTES) or ""
     f:close()
-    for i = 0, frames - 1 do
-        local frame = data:sub(i * MC.FRAME_BYTES + 1, (i + 1) * MC.FRAME_BYTES)
-        if #frame < MC.FRAME_BYTES then break end
-        local frameStart = st.readPos / MC.PCM_BYTES_PER_SEC
-        local frameEnd = frameStart + MC.FRAME_SECONDS
-        local db = frameDbfs(frame)
-        local speech = db > math.max(MC.SPEECH_MIN_DBFS, st.floorDb + MC.SPEECH_ABOVE_FLOOR_DB)
-        -- Noise floor: drop instantly, rise slowly (~0.2 dB/s)
-        if db < st.floorDb then st.floorDb = math.max(db, -80)
-        else st.floorDb = math.min(st.floorDb + 0.02, -20) end
-        if speech then
-            if not st.segStart then
-                st.segId = st.segId + 1
-                st.segStart = math.max(st.committedUntil, frameStart - MC.PAD_SECONDS)
-                st.speechFrom = frameStart
-                st.liveAudioEnd = 0
-            end
-            st.lastSpeech = frameEnd
-        end
-        st.readPos = st.readPos + MC.FRAME_BYTES
-    end
+    lwVad.feed(st, data:sub(1, math.floor(#data / MC.VAD.FRAME_BYTES) * MC.VAD.FRAME_BYTES), MC.VAD)
 end
 
 -- Write [startSec, endSec) of a stream's PCM as a 16 kHz mono WAV file.
 local function writeMeetingWav(st, startSec, endSec, path)
-    local startByte = math.floor(startSec * MC.SAMPLE_RATE) * 2
-    local endByte = math.floor(endSec * MC.SAMPLE_RATE) * 2
-    if endByte <= startByte then return false end
+    local startByte, endByte = lwWav.byteRange(startSec, endSec, MC.SAMPLE_RATE)
+    if not startByte then return false end
     local f = io.open(st.pcm, "rb")
     if not f then return false end
     f:seek("set", startByte)
     local data = f:read(endByte - startByte) or ""
     f:close()
-    if #data < 2 then return false end
     if #data % 2 == 1 then data = data:sub(1, -2) end
-    local header = string.pack("<c4I4c4c4I4I2I2I4I4I2I2c4I4",
-        "RIFF", 36 + #data, "WAVE", "fmt ", 16, 1, 1,
-        MC.SAMPLE_RATE, MC.PCM_BYTES_PER_SEC, 2, 16, "data", #data)
+    if #data < 2 then return false end
     local out = io.open(path, "wb")
     if not out then return false end
-    out:write(header, data)
+    out:write(lwWav.header(#data, MC.SAMPLE_RATE), data)
     out:close()
     return true
-end
-
-local function cleanWhisperText(text)
-    text = (text or ""):gsub("%[[^%]]*%]", ""):gsub("%([^%)]*%)", "")
-    text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-    if text == "" or isHallucination(text) then return "" end
-    return text
-end
-
--- Fraction of the shorter text's words that also appear in the other text.
-local function wordOverlap(a, b)
-    local function set(s)
-        local t, n = {}, 0
-        for w in s:lower():gmatch("[%w']+") do
-            if not t[w] then t[w] = true; n = n + 1 end
-        end
-        return t, n
-    end
-    local sa, na = set(a)
-    local sb, nb = set(b)
-    if na == 0 or nb == 0 then return 0 end
-    local common = 0
-    for w in pairs(sa) do if sb[w] then common = common + 1 end end
-    return common / math.min(na, nb)
 end
 
 -- With speakers instead of headphones the mic hears the call too. Drop a
 -- "Me" line when it overlaps in time with a near-identical "Them" line.
 local function isEchoPair(meLine, themLine)
     if meLine.endSec < themLine.startSec - 2 or meLine.startSec > themLine.endSec + 2 then return false end
-    return wordOverlap(meLine.text, themLine.text) >= MC.ECHO_SIMILARITY
+    return lwText.wordOverlap(meLine.text, themLine.text) >= MC.ECHO_SIMILARITY
 end
 
 local function addMeetingLine(st, startSec, endSec, text)
@@ -2452,7 +2312,7 @@ local function runMeetingRequest(req)
         if code == 0 and stdout and #stdout > 0 then
             local ok, result = pcall(hs.json.decode, stdout)
             if ok and type(result) == "table" and type(result.text) == "string" then
-                text = cleanWhisperText(result.text)
+                text = lwText.cleanWhisper(result.text)
             else
                 log("meeting: unexpected server response: " .. stdout:sub(1, 120))
             end
@@ -2480,44 +2340,18 @@ pumpMeetingQueue = function()
     maybeFinalizeMeetingSave()
 end
 
--- Decide whether each stream's open utterance should be previewed or committed.
+-- Turn the stream's VAD decisions into whisper requests / live-line updates.
 local function scheduleMeetingStream(st, force)
-    if not st.segStart then
-        st.committedUntil = math.max(st.committedUntil, st.readPos / MC.PCM_BYTES_PER_SEC - MC.PAD_SECONDS)
-        return
-    end
-    local now = st.readPos / MC.PCM_BYTES_PER_SEC
-    local silentFor = now - st.lastSpeech
-    local segLen = now - st.segStart
-    local paused = silentFor >= MC.SILENCE_COMMIT
-    if force or paused or segLen >= MC.MAX_UTTERANCE then
-        local segEnd = paused and math.min(now, st.lastSpeech + MC.PAD_SECONDS) or now
-        if st.lastSpeech - st.speechFrom >= MC.MIN_SPEECH then
-            enqueueMeetingRequest({ kind = "commit", stream = st, segId = st.segId,
-                startSec = st.segStart, endSec = segEnd })
-        elseif st.liveSegId == st.segId then
-            st.liveSegId = nil
-            notepadSetLive(st.speaker, "")
-        end
-        st.committedUntil = segEnd
-        if paused or force then
-            st.segStart = nil
+    for _, action in ipairs(lwVad.decide(st, MC.VAD, hs.timer.secondsSinceEpoch(), force)) do
+        if action.kind == "drop" then
+            if st.liveSegId == action.segId then
+                st.liveSegId = nil
+                notepadSetLive(st.speaker, "")
+            end
         else
-            -- Monologue: continue with a fresh utterance right where we cut
-            st.segId = st.segId + 1
-            st.segStart = segEnd
-            st.speechFrom = segEnd
-            st.liveAudioEnd = 0
+            enqueueMeetingRequest({ kind = action.kind, stream = st, segId = action.segId,
+                startSec = action.startSec, endSec = action.endSec })
         end
-        return
-    end
-    local wall = hs.timer.secondsSinceEpoch()
-    if wall - st.lastLiveAt >= MC.LIVE_INTERVAL and now - st.liveAudioEnd >= 0.4
-       and st.lastSpeech - st.speechFrom >= MC.MIN_SPEECH then
-        st.lastLiveAt = wall
-        st.liveAudioEnd = now
-        enqueueMeetingRequest({ kind = "live", stream = st, segId = st.segId,
-            startSec = st.segStart, endSec = now })
     end
 end
 
