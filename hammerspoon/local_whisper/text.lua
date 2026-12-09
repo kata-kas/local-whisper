@@ -17,6 +17,7 @@ M.HALLUCINATIONS = {
 M.NO_CAPITALIZE_APPS = {
     ["com.apple.Terminal"] = true,
     ["com.googlecode.iterm2"] = true,
+    ["com.mitchellh.ghostty"] = true,
     ["dev.warp.Warp-Stable"] = true,
     ["com.microsoft.VSCode"] = true,
     ["com.apple.dt.Xcode"] = true,
