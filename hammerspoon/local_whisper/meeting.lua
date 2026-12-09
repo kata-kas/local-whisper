@@ -16,8 +16,8 @@ local FFMPEG = C.FFMPEG
 local MODELS_DIR = C.MODELS_DIR
 
 local MEETINGS_DIR = CONFIG_DIR .. "/meetings"
--- Streaming transcription: the mic ("Me") and system audio via BlackHole
--- ("Them") are recorded to separate PCM files and transcribed by a resident
+-- Streaming transcription: the mic ("Me") and system audio ("Them": native
+-- Core Audio tap on macOS 14.4+, BlackHole on older macOS) are recorded to separate PCM files and transcribed by a resident
 -- whisper-server (model stays loaded). Each source is split into utterances
 -- by energy-based voice activity detection: while someone talks, a grey
 -- "live" line refreshes about every second; when they pause, the utterance
@@ -110,7 +110,7 @@ newMeetingStream = function(key, speaker, device)
     return lwVad.init({
         key = key,                 -- "me" / "them" (file names)
         speaker = speaker,         -- "Me" / "Them" (labels)
-        device = device,           -- avfoundation device string, e.g. ":BlackHole 2ch"
+        device = device,           -- "system" (native tap) or an avfoundation device, e.g. ":BlackHole 2ch"
         pcm = meetingChunkDir .. "/" .. key .. ".pcm",
         ffmpeg = nil,
         liveSegId = nil,           -- utterance the on-screen live line belongs to
@@ -137,6 +137,9 @@ local function analyzeMeetingStream(st)
     f:seek("set", st.readPos)
     local data = f:read(frames * MC.VAD.FRAME_BYTES) or ""
     f:close()
+    -- Any non-zero byte means real audio arrived (a refused System Audio
+    -- Recording permission yields pure digital silence)
+    if not st.heardSignal and data:find("[^%z]") then st.heardSignal = true end
     lwVad.feed(st, data:sub(1, math.floor(#data / MC.VAD.FRAME_BYTES) * MC.VAD.FRAME_BYTES), MC.VAD)
 end
 
@@ -345,6 +348,16 @@ flushMeetingStreams = function()
 end
 
 startMeetingCapture = function(st)
+    if st.device == "system" then
+        -- Native system-audio capture writes the same 16 kHz mono s16le PCM
+        st.ffmpeg = hs.task.new(audio.SYSTEM_AUDIO_BIN, function(code, _, stderr)
+            log("meeting: system-audio-capture (" .. st.key .. ") exited " .. tostring(code))
+            if code ~= 0 and stderr and stderr ~= "" then log("meeting: " .. stderr:gsub("%s+$", "")) end
+        end, { st.pcm })
+        st.ffmpeg:setEnvironment({ HOME = HOME, PATH = "/usr/bin:/bin" })
+        if not st.ffmpeg:start() then log("meeting: system-audio-capture failed to start") end
+        return
+    end
     local args = { "-y", "-hide_banner", "-loglevel", "error",
         "-f", "avfoundation", "-i", st.device,
         "-ac", "1", "-ar", tostring(MC.SAMPLE_RATE),
@@ -469,7 +482,8 @@ end
 -- Start meeting recording
 startMeeting = function()
     if meetingRecording then return end
-    if not audio.hasBlackHole() then
+    local native = audio.hasNativeCapture()
+    if not native and not audio.hasBlackHole() then
         audio.showBlackHoleSetup()
         return
     end
@@ -490,19 +504,22 @@ startMeeting = function()
 
     log("meeting: start")
 
-    -- Route system audio through the aggregate so BlackHole receives it.
-    audio.switchToAggregateOutput()
+    -- Fallback path only: route system audio through the aggregate so
+    -- BlackHole receives it. Native capture leaves the output device alone.
+    if not native then audio.switchToAggregateOutput() end
 
     notepad.show()
     startMeetingServer()
 
-    -- Separate streams: call audio (BlackHole) = "Them", microphone = "Me"
-    ms.streams = { newMeetingStream("them", "Them", audio.getBlackHoleDevice() or ":BlackHole 2ch") }
+    -- Separate streams: call audio = "Them", microphone = "Me"
+    local callSource = native and "system" or (audio.getBlackHoleDevice() or ":BlackHole 2ch")
+    ms.streams = { newMeetingStream("them", "Them", callSource) }
     local micDev = hs.audiodevice.defaultInputDevice()
     local micName = micDev and micDev:name() or nil
     if micName and micName ~= "BlackHole 2ch" then
         table.insert(ms.streams, 1, newMeetingStream("me", "Me", ":" .. micName))
-        log("meeting: capturing call audio (Them) + mic '" .. micName .. "' (Me)")
+        log("meeting: capturing call audio via " .. (native and "native tap" or "BlackHole")
+            .. " (Them) + mic '" .. micName .. "' (Me)")
     else
         log("meeting: capturing call audio only (no usable default input device)")
     end
@@ -521,6 +538,19 @@ stopMeeting = function()
     if not meetingRecording then return end
     meetingRecording = false
     log("meeting: stop")
+
+    -- Native capture that never delivered a single non-zero sample over a
+    -- real meeting almost certainly lacks the System Audio Recording permission
+    local duration = hs.timer.secondsSinceEpoch() - (meetingStartTime or 0)
+    for _, st in ipairs(ms.streams) do
+        if st.device == "system" and not st.heardSignal and duration > 30 then
+            log("meeting: native call-audio capture received only silence — permission missing?")
+            hs.notify.new({ title = "local-whisper: no call audio",
+                informativeText = "Nothing was captured from your Mac's audio. Allow \"local-whisper system audio\" in "
+                    .. "System Settings › Privacy & Security › Screen & System Audio Recording, "
+                    .. "or write 'blackhole' to ~/.local-whisper/call_audio to use BlackHole." }):send()
+        end
+    end
 
     stopMeetingCapture()
     if meetingControlTimer then meetingControlTimer:stop(); meetingControlTimer = nil end

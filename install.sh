@@ -203,65 +203,87 @@ bash "$SCRIPT_DIR/setup.sh"
 echo ""
 info "Step 6/6: Meeting recording mode (optional)"
 echo ""
-echo "  Adds 'Meeting Mode' to the menu bar — captures system audio during"
-echo "  calls (Zoom, Meet, Teams, etc.), produces a live transcript and"
-echo "  Ollama summary."
+echo "  Adds 'Meeting Notes' to the menu bar — a live, speaker-labelled"
+echo "  transcript of calls (Zoom, Meet, Teams, etc.): your microphone as"
+echo "  'Me', the call audio as 'Them', plus an optional summary."
 echo ""
-echo "  Requires BlackHole 2ch (free virtual audio driver). On opt-in, this"
-echo "  installer also builds a small Swift helper that creates a"
-echo "  Multi-Output Device automatically — no Audio MIDI Setup needed."
+echo "  On macOS 14.4+ call audio is captured natively (Core Audio tap) —"
+echo "  nothing else to install. Older macOS uses the BlackHole 2ch driver."
 echo ""
 echo "  Skip if you only want hold-to-dictate. Re-run this installer later"
 echo "  to enable it."
 echo ""
 read -r -p "  Enable meeting recording mode? [y/N]: " ENABLE_MEETING
 
-if [[ "$ENABLE_MEETING" =~ ^[Yy]$ ]]; then
-    if brew list --cask blackhole-2ch &>/dev/null; then
-        ok "BlackHole 2ch already installed"
-    else
-        info "Installing BlackHole 2ch..."
-        brew install --cask blackhole-2ch
-        ok "BlackHole 2ch installed"
-    fi
+# True when macOS is at least $1.$2
+macos_at_least() {
+    local v major minor
+    v=$(sw_vers -productVersion)
+    major=${v%%.*}; minor=$(echo "$v" | cut -d. -f2); minor=${minor:-0}
+    (( major > $1 || (major == $1 && minor >= $2) ))
+}
 
-    HELPER_SRC="$SCRIPT_DIR/tools/aggregate-audio.swift"
+if [[ "$ENABLE_MEETING" =~ ^[Yy]$ ]]; then
     HELPER_BIN_DIR="$CONFIG_DIR/bin"
-    HELPER_BIN="$HELPER_BIN_DIR/aggregate-audio"
-    if [[ ! -f "$HELPER_SRC" ]]; then
-        error "Missing $HELPER_SRC — meeting mode helper cannot be built."
-        exit 1
-    fi
     mkdir -p "$HELPER_BIN_DIR"
-    info "Building audio helper (swiftc)..."
-    if swiftc -O "$HELPER_SRC" -o "$HELPER_BIN"; then
-        ok "Helper installed at $HELPER_BIN"
-        # Streaming meeting transcription uses large-v3-turbo (fast + accurate)
-        TURBO_MODEL="$WHISPER_CPP_DIR/models/ggml-large-v3-turbo-q5_0.bin"
-        if [[ ! -f "$TURBO_MODEL" ]]; then
-            info "Downloading ggml-large-v3-turbo-q5_0.bin for live meeting transcription (~550 MB)..."
-            (cd "$WHISPER_CPP_DIR" && bash ./models/download-ggml-model.sh large-v3-turbo-q5_0) \
-                || warn "Turbo model download failed — meeting mode will use your dictation model"
+
+    if macos_at_least 14 4; then
+        # Native system-audio capture: no virtual driver, output device untouched
+        SAC_SRC="$SCRIPT_DIR/tools/system-audio-capture.swift"
+        SAC_PLIST="$SCRIPT_DIR/tools/system-audio-capture.plist"
+        SAC_BIN="$HELPER_BIN_DIR/system-audio-capture"
+        info "Building system-audio capture helper (swiftc)..."
+        if swiftc -O "$SAC_SRC" -o "$SAC_BIN" \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$SAC_PLIST"; then
+            ok "Helper installed at $SAC_BIN"
+            echo "  The first meeting may ask to allow 'System Audio Recording'."
+        else
+            error "Failed to build the capture helper. Is the Xcode Command Line Tools package installed?"
+            error "  xcode-select --install"
+            exit 1
         fi
     else
-        error "Failed to build audio helper. Is the Xcode Command Line Tools package installed?"
-        error "  xcode-select --install"
-        exit 1
+        # Fallback: BlackHole + an aggregate output device
+        if brew list --cask blackhole-2ch &>/dev/null; then
+            ok "BlackHole 2ch already installed"
+        else
+            info "Installing BlackHole 2ch..."
+            brew install --cask blackhole-2ch
+            ok "BlackHole 2ch installed"
+        fi
+
+        HELPER_SRC="$SCRIPT_DIR/tools/aggregate-audio.swift"
+        HELPER_BIN="$HELPER_BIN_DIR/aggregate-audio"
+        info "Building audio helper (swiftc)..."
+        if swiftc -O "$HELPER_SRC" -o "$HELPER_BIN"; then
+            ok "Helper installed at $HELPER_BIN"
+        else
+            error "Failed to build audio helper. Is the Xcode Command Line Tools package installed?"
+            error "  xcode-select --install"
+            exit 1
+        fi
+
+        info "Creating 'local-whisper Output' Multi-Output Device..."
+        if AGG_UID=$("$HELPER_BIN" create 2>&1); then
+            ok "Aggregate device ready (UID: $AGG_UID)"
+            echo "  Meeting mode will switch your system output to this device only"
+            echo "  while a meeting is recording, then switch back when you stop."
+        else
+            warn "Could not create aggregate device automatically:"
+            warn "  $AGG_UID"
+            warn "If you just installed BlackHole, you may need to reboot first,"
+            warn "then re-run this installer."
+        fi
     fi
 
-    info "Creating 'local-whisper Output' Multi-Output Device..."
-    if AGG_UID=$("$HELPER_BIN" create 2>&1); then
-        ok "Aggregate device ready (UID: $AGG_UID)"
-        echo ""
-        echo "  Meeting mode will switch your system output to this device only"
-        echo "  while a meeting is recording, then switch back when you stop."
-        echo "  No further setup needed — start meetings from the menu bar."
-    else
-        warn "Could not create aggregate device automatically:"
-        warn "  $AGG_UID"
-        warn "If you just installed BlackHole, you may need to reboot first,"
-        warn "then re-run this installer."
+    # Streaming meeting transcription uses large-v3-turbo (fast + accurate)
+    TURBO_MODEL="$WHISPER_CPP_DIR/models/ggml-large-v3-turbo-q5_0.bin"
+    if [[ ! -f "$TURBO_MODEL" ]]; then
+        info "Downloading ggml-large-v3-turbo-q5_0.bin for live meeting transcription (~550 MB)..."
+        (cd "$WHISPER_CPP_DIR" && bash ./models/download-ggml-model.sh large-v3-turbo-q5_0) \
+            || warn "Turbo model download failed — meeting mode will use your dictation model"
     fi
+    ok "Meeting mode ready — start it from the menu bar"
 else
     ok "Skipped — meeting mode disabled. Re-run installer to enable."
 fi
