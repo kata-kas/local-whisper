@@ -1,5 +1,7 @@
 # local-whisper
 
+> Fork of [luisalima/local-whisper](https://github.com/luisalima/local-whisper) by Luisa Lima, with Claude-powered meeting summaries, CI linting and security hardening.
+
 A fast, fully-local speech-to-text dictation tool for macOS with voice commands, powered by [whisper.cpp](https://github.com/ggml-org/whisper.cpp). No subscriptions, no cloud — just local transcription optimized for Apple Silicon.
 
 Hold **Right Cmd**, speak, release — text appears at your cursor.
@@ -47,7 +49,7 @@ For a full guide on writing custom commands, see **[docs/VOICE_COMMANDS.md](docs
 ## Install
 
 ```bash
-git clone https://github.com/luisalima/local-whisper.git && cd local-whisper && ./install.sh
+git clone https://github.com/kata-kas/local-whisper.git && cd local-whisper && ./install.sh
 ```
 
 The installer handles everything: Homebrew dependencies, building whisper.cpp, downloading models, and setting up Hammerspoon. It then runs `setup.sh` which walks you through choosing your trigger key, microphone, and granting permissions.
@@ -68,7 +70,7 @@ brew install --cask hammerspoon
 
 # 2. Build whisper.cpp
 cd ~
-git clone https://github.com/ggml-org/whisper.cpp
+git clone --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp  # pinned; see install.sh
 cd whisper.cpp
 cmake -B build
 cmake --build build -j --config Release
@@ -274,4 +276,4 @@ This project was **vibe-coded** — built quickly with AI assistance for persona
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Originally created by [Luisa Lima](https://github.com/luisalima/local-whisper); this fork keeps the original copyright notice.

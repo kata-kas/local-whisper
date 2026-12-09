@@ -22,6 +22,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # ─── Configurable paths ─────────────────────────────────────────────────────
 WHISPER_CPP_DIR="$HOME/whisper.cpp"
+# Pinned whisper.cpp release (tag + the commit it must resolve to). Bump both together.
+WHISPER_CPP_VERSION="v1.9.6"
+WHISPER_CPP_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
 WHISPER_MODEL="medium"
 HAMMERSPOON_DIR="$HOME/.hammerspoon"
 
@@ -83,8 +86,16 @@ if [[ -x "$WHISPER_CPP_DIR/build/bin/whisper-cli" ]]; then
     ok "whisper-cli already built at $WHISPER_CPP_DIR/build/bin/whisper-cli"
 else
     if [[ ! -d "$WHISPER_CPP_DIR" ]]; then
-        info "Cloning whisper.cpp..."
-        git clone https://github.com/ggml-org/whisper.cpp "$WHISPER_CPP_DIR"
+        info "Cloning whisper.cpp ${WHISPER_CPP_VERSION}..."
+        git -c advice.detachedHead=false clone --depth 1 --branch "$WHISPER_CPP_VERSION" \
+            https://github.com/ggml-org/whisper.cpp "$WHISPER_CPP_DIR"
+        ACTUAL_COMMIT="$(git -C "$WHISPER_CPP_DIR" rev-parse HEAD)"
+        if [[ "$ACTUAL_COMMIT" != "$WHISPER_CPP_COMMIT" ]]; then
+            error "whisper.cpp ${WHISPER_CPP_VERSION} resolved to ${ACTUAL_COMMIT}, expected ${WHISPER_CPP_COMMIT}"
+            error "Refusing to build an unexpected commit. Remove $WHISPER_CPP_DIR and re-run, or update the pin."
+            exit 1
+        fi
+        ok "whisper.cpp ${WHISPER_CPP_VERSION} verified (${ACTUAL_COMMIT:0:12})"
     else
         ok "whisper.cpp repo already at $WHISPER_CPP_DIR"
     fi
