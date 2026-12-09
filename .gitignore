@@ -20,3 +20,8 @@ config.yaml
 
 # Dolt database files (added by bd init)
 *.db
+
+# beads
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
