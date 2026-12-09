@@ -1,0 +1,9 @@
+# Dependabot version updates.
+# The runtime has no package manifests (Lua + shell; deps come from Homebrew),
+# so this currently covers GitHub Actions only — it activates once workflows exist.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
