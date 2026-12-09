@@ -16,7 +16,7 @@ warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 HAMMERSPOON_DIR="$HOME/.hammerspoon"
 CONFIG_DIR="$HOME/.local-whisper"
 WHISPER_CPP_DIR="$HOME/whisper.cpp"
-WHISPER_TMP="${TMPDIR:-/tmp}/whisper-dictate"
+WHISPER_TMP="${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}/whisper-dictate"
 
 echo ""
 echo -e "${BOLD}local-whisper uninstaller${NC}"
