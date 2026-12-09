@@ -40,3 +40,16 @@ jobs:
           for f in hammerspoon/*.lua hammerspoon/local_whisper/*.lua; do luac5.4 -p "$f"; done
       - name: Unit tests (pure modules)
         run: lua5.4 tests/lua/run.lua
+
+  swift:
+    name: swift helpers
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Build audio helpers
+        run: |
+          swiftc -O tools/aggregate-audio.swift -o /tmp/aggregate-audio
+          swiftc -O tools/system-audio-capture.swift -o /tmp/system-audio-capture \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
+            -Xlinker tools/system-audio-capture.plist
+          otool -s __TEXT __info_plist /tmp/system-audio-capture | grep -q . || { echo "Info.plist not embedded"; exit 1; }

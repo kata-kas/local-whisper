@@ -7,6 +7,8 @@ local CONFIG_DIR = C.CONFIG_DIR
 local M = {}
 
 local MEETING_HELPER_BIN = CONFIG_DIR .. "/bin/aggregate-audio"
+-- Native system-audio capture (Core Audio process tap; tools/system-audio-capture.swift)
+local SYSTEM_AUDIO_BIN = CONFIG_DIR .. "/bin/system-audio-capture"
 local meetingPriorOutputUID = nil
 
 -- Run the aggregate-audio helper synchronously; returns (stdout, exitCode).
@@ -22,7 +24,17 @@ local function runAudioHelper(...)
     return out, code or -1
 end
 
--- Check that everything meeting mode needs is in place.
+-- Native capture: helper built by install.sh and macOS 14.4+ (process taps).
+-- Preferred: no virtual driver and the user's output device is left alone.
+local CALL_AUDIO_FILE = CONFIG_DIR .. "/call_audio"  -- "blackhole" forces the fallback
+local function hasNativeCapture()
+    if not hs.fs.attributes(SYSTEM_AUDIO_BIN) then return false end
+    if C.readFile(CALL_AUDIO_FILE):gsub("%s+", "") == "blackhole" then return false end
+    local v = hs.host.operatingSystemVersion()
+    return v.major > 14 or (v.major == 14 and v.minor >= 4)
+end
+
+-- Fallback (older macOS): BlackHole + aggregate output helper in place.
 local function hasBlackHole()
     if not hs.audiodevice.findInputByName("BlackHole 2ch") then return false end
     if not hs.fs.attributes(MEETING_HELPER_BIN) then return false end
@@ -46,10 +58,9 @@ local function showBlackHoleSetup()
         .. "To enable it, re-run the installer and answer 'y' when asked\n"
         .. "about meeting recording mode:\n\n"
         .. "  cd <your local-whisper clone> && ./install.sh\n\n"
-        .. "The installer will:\n"
-        .. "  1. Install BlackHole 2ch (virtual audio driver)\n"
-        .. "  2. Build a small helper at ~/.local-whisper/bin/aggregate-audio\n"
-        .. "  3. Create a Multi-Output Device automatically\n\n"
+        .. "On macOS 14.4+ it builds a small helper that captures call audio\n"
+        .. "natively. On older macOS it installs the BlackHole 2ch driver and\n"
+        .. "sets up a Multi-Output Device automatically.\n\n"
         .. "No manual Audio MIDI Setup steps required."
     hs.dialog.blockAlert("Meeting Mode Setup", msg, "OK")
 end
@@ -143,6 +154,8 @@ local function restorePriorOutput()
 end
 
 M.hasBlackHole = hasBlackHole
+M.hasNativeCapture = hasNativeCapture
+M.SYSTEM_AUDIO_BIN = SYSTEM_AUDIO_BIN
 M.getBlackHoleDevice = getBlackHoleDevice
 M.showBlackHoleSetup = showBlackHoleSetup
 M.switchToAggregateOutput = switchToAggregateOutput

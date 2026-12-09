@@ -169,13 +169,19 @@ Refinement only runs on text longer than 50 characters. Short dictations are ins
 
 ## Meeting mode (optional)
 
-Captures call audio (Zoom, Meet, Teams…) through BlackHole and your microphone, and transcribes both **live**, Granola-style:
+Captures call audio (Zoom, Meet, Teams…) and your microphone, and transcribes both **live**, Granola-style:
 
 - **Me / Them**: your mic is labelled **Me**, call audio is **Them** (speaker separation by source, not by voice: several remote people all show as Them)
 - **Streaming**: a grey live line updates about every second while someone talks; when they pause it becomes a final, timestamped line
 - **Fast**: a resident `whisper-server` keeps the model loaded on a private Unix socket (no network port). It uses `ggml-large-v3-turbo-q5_0` if present (the installer downloads it), otherwise your dictation model
 - **Speakers instead of headphones**: lines your mic picks up from the call are detected and dropped as echo
 - Transcripts are saved to `~/.local-whisper/meetings/` with speaker labels, plus an optional summary (below)
+
+**How call audio is captured**
+
+- **macOS 14.4+ (default):** a small helper (`tools/system-audio-capture.swift`) records what your Mac plays with a Core Audio process tap. No virtual driver, and your output device is never switched. The first meeting may ask you to allow **local-whisper system audio** under *System Settings › Privacy & Security › Screen & System Audio Recording*. If a meeting captures only silence, local-whisper tells you how to fix it.
+- **Older macOS, or as a fallback:** the [BlackHole](https://github.com/ExistentialAudio/BlackHole) virtual driver plus an automatic Multi-Output Device; output is switched only while recording. To force this path when BlackHole is installed: `echo blackhole > ~/.local-whisper/call_audio`.
+- The native helper requests permission for itself through an undocumented macOS function, because Hammerspoon doesn't declare the system-audio permission. If a future macOS update breaks this, use the BlackHole fallback.
 
 ## Meeting summaries with Claude (optional)
 
