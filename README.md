@@ -83,6 +83,7 @@ cmake --build build -j --config Release
 
 # 5. Copy Hammerspoon config
 cp hammerspoon/init.lua ~/.hammerspoon/init.lua
+cp -R hammerspoon/local_whisper ~/.hammerspoon/
 ```
 
 </details>
@@ -122,7 +123,7 @@ The default `:default` uses your system input device — this is recommended as 
 ffmpeg -f avfoundation -list_devices true -i ""
 ```
 
-Then update `AUDIO_DEVICE` in `~/.hammerspoon/init.lua` (e.g., `:0`, `:1`).
+Then update `AUDIO_DEVICE` in `~/.hammerspoon/local_whisper/config.lua` (e.g., `:0`, `:1`).
 
 ## Menu bar
 
@@ -262,7 +263,7 @@ Modifier key hold/release (detected by Hammerspoon eventtap)
 
 ## Auto-stop on silence
 
-Recording automatically stops after 3 consecutive seconds of silence (< -40 dB). This is useful for hands-free dictation. Configure thresholds in `init.lua`:
+Recording automatically stops after 3 consecutive seconds of silence (< -40 dB). This is useful for hands-free dictation. Configure thresholds in `~/.hammerspoon/local_whisper/config.lua`:
 
 ```lua
 local AUTO_STOP_SILENCE_SECONDS = 3
@@ -273,9 +274,9 @@ local AUTO_STOP_THRESHOLD_DB = -40
 
 - **No transcription output**: Check `$TMPDIR/whisper-dictate/whisper-dictate.log` for errors (run `echo $TMPDIR` to find the path)
 - **ffmpeg exits immediately (code 251)**: `AUDIO_DEVICE` is missing the colon prefix — use `:0` not `0`. The `:` tells avfoundation it's an audio device.
-- **Wrong microphone**: Run `ffmpeg -f avfoundation -list_devices true -i ""` and update `AUDIO_DEVICE` in init.lua (or use `:default`)
+- **Wrong microphone**: Run `ffmpeg -f avfoundation -list_devices true -i ""` and update `AUDIO_DEVICE` in `local_whisper/config.lua` (or use `:default`)
 - **Trigger key does nothing**: Accessibility permission may need toggling. Go to System Settings > Privacy & Security > Accessibility, toggle Hammerspoon **OFF then ON**, then run `hs.reload()` in the Hammerspoon console
-- **External keyboard mapping**: Some keyboards (e.g., Logitech MX Keys) send non-standard modifier flags. Try different `TRIGGER_KEY` values (`rightAlt`, `rightCmd`, `rightCtrl`) in init.lua
+- **External keyboard mapping**: Some keyboards (e.g., Logitech MX Keys) send non-standard modifier flags. Try different `TRIGGER_KEY` values (`rightAlt`, `rightCmd`, `rightCtrl`) in `local_whisper/config.lua`
 - **`hs` command not found**: Run `hs.ipc.cliInstall()` in Hammerspoon console
 - **Voice commands not triggering**: Check the log to see what whisper transcribed — add command words to `~/.local-whisper/prompt`
 - **Overlay not appearing**: Hammerspoon may need Accessibility permission re-granted after updates
