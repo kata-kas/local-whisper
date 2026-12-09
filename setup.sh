@@ -133,7 +133,7 @@ run_with_timeout() {
 }
 
 check_accessibility() {
-    [[ -n "$HS_BIN" ]] && run_with_timeout 5 "$HS_BIN" -c "return hs.accessibilityState()" 2>/dev/null | grep -q "true"
+    [[ -n "$HS_BIN" ]] && grep -q "true" <<< "$(run_with_timeout 5 "$HS_BIN" -c "return hs.accessibilityState()" 2>/dev/null)"
 }
 
 check_microphone() {
