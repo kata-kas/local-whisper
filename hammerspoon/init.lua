@@ -1700,7 +1700,7 @@ local function showBlackHoleSetup()
     local msg = "Meeting mode is disabled.\n\n"
         .. "To enable it, re-run the installer and answer 'y' when asked\n"
         .. "about meeting recording mode:\n\n"
-        .. "  cd ~/code/local-free-openwhisper && ./install.sh\n\n"
+        .. "  cd <your local-whisper clone> && ./install.sh\n\n"
         .. "The installer will:\n"
         .. "  1. Install BlackHole 2ch (virtual audio driver)\n"
         .. "  2. Build a small helper at ~/.local-whisper/bin/aggregate-audio\n"
