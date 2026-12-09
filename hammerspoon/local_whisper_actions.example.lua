@@ -64,11 +64,12 @@ return {
         if reminder then
             local origStripped = ctx.text:gsub("[%.%,%!%?]+$", "")
             local content = origStripped:match("%w+%s+%w+%s+%w+[%s%p]+(.+)$") or reminder
-            local script = string.format(
-                'tell application "Reminders" to make new reminder with properties {name:"%s"}',
-                content:gsub('"', '\\"')
-            )
-            ctx:runShell("osascript -e '" .. script:gsub("'", "'\\''") .. "'")
+            -- Pass the text as an argument: never splice dictated text into AppleScript
+            local quoted = "'" .. content:gsub("'", "'\\''") .. "'"
+            ctx:runShell("osascript"
+                .. " -e 'on run argv'"
+                .. " -e 'tell application \"Reminders\" to make new reminder with properties {name:(item 1 of argv)}'"
+                .. " -e 'end run' -- " .. quoted)
             ctx:launchApp("Reminders")
             ctx:disableInsert()
             ctx:notify("Reminder added: " .. content)

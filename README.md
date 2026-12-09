@@ -176,7 +176,7 @@ Meeting mode can summarize transcripts with the [Claude Code](https://claude.com
 | `~/.local-whisper/summary_provider` | `ollama` (default, local, needs LLM Refine ON) or `claude` |
 | `~/.local-whisper/summary_model` | Claude model alias (default: `sonnet`) |
 
-The summary runs `claude -p` with all tools disabled and a 3-minute timeout; the transcript is always saved even if summarization fails. For long-lived unattended use, consider `claude setup-token`.
+The summary runs `claude -p` with built-in tools, MCP servers, hooks, plugins and your Claude settings disabled (`--tools '' --restricted --strict-mcp-config --safe-mode`) and a 3-minute timeout; the transcript is always saved even if summarization fails. For long-lived unattended use, consider `claude setup-token`.
 
 ## Faster live preview
 
