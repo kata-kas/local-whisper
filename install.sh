@@ -180,6 +180,11 @@ else
     ok "Hammerspoon config installed"
 fi
 
+# Modules required by init.lua (replaced wholesale: no user settings live here)
+rm -rf "$HAMMERSPOON_DIR/local_whisper"
+cp -R "$SCRIPT_DIR/hammerspoon/local_whisper" "$HAMMERSPOON_DIR/local_whisper"
+ok "Modules installed to ~/.hammerspoon/local_whisper/"
+
 # Install example voice commands if user doesn't have a config yet
 if [[ ! -f "$HAMMERSPOON_DIR/local_whisper_actions.lua" ]]; then
     if [[ -f "$SCRIPT_DIR/hammerspoon/local_whisper_actions.example.lua" ]]; then

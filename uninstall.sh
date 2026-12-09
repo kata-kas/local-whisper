@@ -44,6 +44,10 @@ if [[ -f "$HAMMERSPOON_DIR/init.lua" ]] && grep -q "local-whisper" "$HAMMERSPOON
 else
     info "No local-whisper init.lua found (skipped)"
 fi
+if [[ -d "$HAMMERSPOON_DIR/local_whisper" ]]; then
+    rm -rf "$HAMMERSPOON_DIR/local_whisper"
+    ok "Removed ~/.hammerspoon/local_whisper/"
+fi
 
 if [[ -f "$HAMMERSPOON_DIR/local_whisper_actions.lua" ]]; then
     rm "$HAMMERSPOON_DIR/local_whisper_actions.lua"
